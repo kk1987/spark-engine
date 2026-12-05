@@ -3,6 +3,7 @@
 /engine-rs/target/
 /var/
 /spark.env
+/spark-qwen4.env
 __pycache__/
 *.pyc
 .venv/
