@@ -138,7 +138,7 @@ impl DFlash {
             });
         }
 
-        // Load target's lm_head and quantize to NVFP4 for blazing-fast full-vocab drafting (286 MB -> ~1.1 ms)
+        // the target's lm_head as the draft head, NVFP4 (QWEN4_DFLASH_FP4=0: FP8): 286 MB, ~1.1 ms per full-vocab draft
         let tck = Checkpoint::open(target_dir, dev);
         let lm_w = tck.get("lm_head.weight").to_kind(Kind::BFloat16).contiguous();
         let draft_head = DenseLin::from_bf16(lm_w, fp4, false);
@@ -151,7 +151,7 @@ impl DFlash {
     }
 
     /// Absorb `n` target tap rows (`taps`: `[5, n, 2048]` F32) at RoPE positions `[*pos0_dev .. *pos0_dev + n)`
-    /// into `st`'s sliding-window context KV. CUDA-graph safe for fixed `n`!
+    /// into `st`'s sliding-window context KV. CUDA-graph safe for a fixed `n`.
     pub fn absorb_dev(&self, st: &DfState, taps: &Tensor, pos0_dev: &Tensor, n: i64) {
         if n <= 0 { return; }
         // [5, n, 2048] -> [n, 5, 2048] -> [n, 10240]
@@ -171,7 +171,7 @@ impl DFlash {
 
     /// Propose `k` draft tokens (1 <= k <= block_size - 1) given `anchor_dev [1]` I64 and `pos0_dev [1]` I32.
     /// `blk_ids` is a fixed `[k + 1]` I64 buffer pre-filled with `[0, mask_id, ..., mask_id]`; slot 0 is updated from `anchor_dev`.
-    /// Returns `out_tokens [k]` I64 on device. 100% CUDA-graph safe!
+    /// Returns `out_tokens [k]` I64 on device. CUDA-graph safe.
     pub fn propose_dev(
         &self,
         m: &Model,

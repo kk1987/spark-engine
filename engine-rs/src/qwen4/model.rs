@@ -37,6 +37,16 @@ pub const DEC_ROWS: i64 = 16;
 /// commits its accepted rows inside the next verify (see `Model::commit_dev`).
 pub const GDN_PEND_ROWS: i64 = 8;
 
+/// QWEN4_GDN_FUSED_COMMIT (default on, `0` off; read once): a commit of <= GDN_PEND_ROWS accepted rows only copies their
+/// recurrence inputs to `GdnPend`, and the next step applies them to S inside its own recurrence (one read and write of
+/// each 2 MB layer state saved per round, same operations in the same order). `0`: the commit replays the accepted rows
+/// through the recurrence right away (`write_state = 1`), as for longer commits; outputs identical on the 14-request
+/// regression set (greedy, sampled, streamed, concurrent), decode speed the same within noise there.
+pub fn gdn_fused_commit() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("QWEN4_GDN_FUSED_COMMIT").as_deref() != Ok("0"))
+}
+
 /// Target layers whose mixed attention input (`attn_mix`) is tapped for DFlash2 (config target_layer_ids + 1).
 pub const TAP_LAYERS: [usize; 5] = [20, 24, 28, 32, 36];
 
@@ -186,7 +196,7 @@ impl DenseLin {
         y
     }
 
-    /// BF16-native prefill matmul (returns BF16 with zero F32 cast!).
+    /// Prefill matmul on BF16 activations; returns BF16 (no F32 round trip).
     pub fn fwd_bf16_raw(&self, x_bf16: &Tensor) -> Tensor {
         let w = self.bf16.as_ref().expect("bf16 weight kept for prefill");
         x_bf16.matmul(&w.tr())
@@ -295,7 +305,7 @@ impl Gdn {
             ck.get(&format!("{key}.in_proj_a.weight")),
             ck.get(&format!("{key}.in_proj_b.weight")),
         ], 0);
-        // GDN qkvz/out: NVFP4 in mixed mode (matches vLLM recipe: 1.01B params -> 0.56 GB)
+        // GDN qkvz/out: NVFP4 in mixed mode (see Prec; 1.01B params -> 0.56 GB)
         Gdn {
             qkvz: DenseLin::from_bf16(qkvz, Prec::Nvfp4, true),
             o: DenseLin::from_bf16(ck.get(&format!("{key}.out_proj.weight")), Prec::Nvfp4, true),
@@ -320,7 +330,7 @@ pub struct Qsa {
 
 impl Qsa {
     fn load(ck: &Checkpoint, key: &str) -> Self {
-        // QSA q/k/v/o/idx: FP8 in mixed mode (matches vLLM recipe: attention kept high-precision FP8!);
+        // QSA q/k/v/o/idx: FP8 in mixed mode (see Prec);
         // fused [q+gate | k | v | indexer] rows, see qsa_split
         let qkv_idx = Tensor::cat(&[
             ck.get(&format!("{key}.q_proj.weight")),
@@ -402,7 +412,7 @@ impl Moe {
             ck.get(&format!("{key}.shared_expert.gate_proj.weight")),
             ck.get(&format!("{key}.shared_expert.up_proj.weight")),
         ], 0);
-        // Shared expert: NVFP4 in mixed mode (as the vLLM recipe); router + shared_expert_gate pick the experts: BF16, as the
+        // Shared expert: NVFP4 in mixed mode (see Prec); router + shared_expert_gate pick the experts: BF16, as the
         // checkpoint (FP8 copies of them and GDN a / b would save ~0.1 ms per k = 3 verify)
         Moe {
             gate: DenseLin::from_bf16(gate_w, Prec::Bf16, true),
@@ -437,7 +447,8 @@ impl Moe {
         out
     }
 
-    /// BF16-native prefill MoE: zero F32<->BF16 casts, writes shared directly into `out` FP32 and atomicAdds routed experts!
+    /// Prefill MoE on BF16 activations (no F32 <-> BF16 casts): the shared expert writes `out` (FP32) and the routed
+    /// experts add to it in slot order (moe_combine_kernel, deterministic).
     fn fwd_bf16(&self, x_bf16: &Tensor) -> Tensor {
         let r = x_bf16.size()[0];
         let gl = self.gate.fwd_bf16_raw(x_bf16);
@@ -561,7 +572,7 @@ impl Ple {
         extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
         let n = rows.len();
         let mut host = vec![0u8; n * 128];
-        // Always issue MADV_WILLNEED + parallel gather so cold NVMe pages fault concurrently instead of serially!
+        // MADV_WILLNEED + parallel gather: cold NVMe pages fault concurrently instead of one at a time
         let mut pages: Vec<usize> = rows.iter().map(|&r| (self.row_ptr(r) as usize) & !4095).collect();
         pages.sort_unstable();
         pages.dedup();
@@ -669,7 +680,7 @@ pub struct Model {
     pub mixer: Hc,
     pub lm_head: DenseLin,
     pub qsa_indices: Vec<usize>,
-    _ck: Checkpoint, // keeps PLE mmap alive!
+    _ck: Checkpoint, // keeps the PLE table's mmap alive
 }
 
 /// Split the fused QSA projection rows `[q+gate 16 x 512 | k 512 | v 512 | indexer 640]` into (q+gate, k, v, idx).
@@ -728,7 +739,7 @@ impl Model {
 
         let embed = ck.get(&format!("{P}embed_tokens.weight")).to_kind(Kind::BFloat16).contiguous();
         let mixer = Hc::load(&ck, &format!("{P}hyper_connection_mixer"), false);
-        // lm_head is only ever run on <= 64 rows; drop its BF16 copy if quantized to save 1.02 GB!
+        // lm_head only runs on <= 64 rows (last prompt row, verify chains), so no BF16 copy is kept: 1.02 GB saved
         let lm_head = DenseLin::from_bf16(ck.get("lm_head.weight"), Prec::Fp8, false);
 
         let (ple, keep_files) = Ple::load(&ck, &format!("{P}layers.{ple_layer}.ple"));
@@ -1039,8 +1050,9 @@ impl Model {
     }
 
     /// Commit the first `n` accepted rows of the last uncommitted `step_dev` into `seq`'s GDN/PLE states.
-    /// For `n <= GDN_PEND_ROWS` the GDN rows only go into `seq.gdn_gp` (see `GdnPend`): S gets them inside the next
-    /// `step_dev`, which saves a recurrence pass per layer; so every uncommitted step must be followed by its commit.
+    /// For `n <= GDN_PEND_ROWS` (and QWEN4_GDN_FUSED_COMMIT on) the GDN rows only go into `seq.gdn_gp` (see `GdnPend`):
+    /// S gets them inside the next `step_dev`, which saves a recurrence pass per layer; so every uncommitted step must be
+    /// followed by its commit.
     /// `nd_dev`: optional device int32 `[1]` (for CUDA graphs); if None, commits `n` rows.
     pub fn commit_dev(&self, seq: &mut Seq, n: i64, nd_dev: Option<&Tensor>) {
         if let Some(nrm) = &seq.pend_ple {
@@ -1053,7 +1065,7 @@ impl Model {
                     let LayerState::Gdn { s, conv } = &seq.states[l.idx] else { unreachable!() };
                     let ss = ffi::Segs::new(&rows, &[s]);
                     let cs = ffi::Segs::new(&rows, &[conv]);
-                    if n <= GDN_PEND_ROWS {
+                    if n <= GDN_PEND_ROWS && gdn_fused_commit() {
                         ffi::gdn_pend_copy(y, ab, &ss, nd_dev, &[seq.gdn_gp.ptr(l.idx)], n);
                     } else {
                         ffi::gdn_recur_segs(y, ab, &Tensor::empty([0], (Kind::Float, Device::Cuda(0))),
@@ -1170,7 +1182,7 @@ impl Model {
                 }
                 let tap_slot = TAP_LAYERS.iter().position(|&tl| tl == l.idx);
                 if use_bf16_pf {
-                    // Layer-major BF16-native prefill: zero F32<->BF16 casts, zero min_all/post_all copies, zero-pout MoE!
+                    // Layer-major prefill on BF16 activations (no F32 <-> BF16 casts)
                     let post_all = emp(&[chunk_n as i64, H], Kind::Float);
                     let min_all = emp(&[chunk_n as i64, D], Kind::BFloat16);
                     let mut a = 0i64;
@@ -1296,7 +1308,7 @@ impl Model {
                     pend = Some((post_m.unwrap(), moe_out));
                 }
             }
-            // Only compute final mixer + lm_head on the very last token of the prompt!
+            // final mixer + lm_head only on the prompt's last token
             if off + chunk_n == total {
                 let last_idx = chunk_n as i64 - 1;
                 let xl = if use_bf16_pf { x.narrow(0, last_idx, 1).to_kind(Kind::Float) } else { x.narrow(0, last_idx, 1) };

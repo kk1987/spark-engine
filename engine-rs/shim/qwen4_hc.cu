@@ -22,7 +22,7 @@ __global__ void apply_kernel(float* __restrict__ X, const float* __restrict__ po
     X[idx] += post[r * H + s] * y[(int64_t) r * D + i];
 }
 
-// n[r][s*2048 + i] = X[r][s][i] * rsqrt(mean_i X^2 + eps) * w1[s*2048 + i]; one block (256) per (r, s), 2 float4/thread in regs!
+// n[r][s*2048 + i] = X[r][s][i] * rsqrt(mean_i X^2 + eps) * w1[s*2048 + i]; one block (256) per (r, s), 2 float4 per thread kept in registers.
 __global__ __launch_bounds__(256) void norm_kernel(const float* __restrict__ X, const float* __restrict__ w1, float* __restrict__ n)
 {
     __shared__ float red[8];
@@ -46,7 +46,7 @@ __global__ __launch_bounds__(256) void norm_kernel(const float* __restrict__ X, 
     n4[tid + 256] = make_float4(b.x * sc * wb.x, b.y * sc * wb.y, b.z * sc * wb.z, b.w * sc * wb.w);
 }
 
-// apply_kernel followed by norm_kernel in one pass (2 float4/thread kept in regs -> zero re-read of X!)
+// apply_kernel followed by norm_kernel in one pass (2 float4 per thread kept in registers, so X is read once)
 __global__ __launch_bounds__(256) void apply_norm_kernel(float* __restrict__ X, const float* __restrict__ post, const float* __restrict__ y,
                                                          const float* __restrict__ w1, float* __restrict__ n)
 {
@@ -102,7 +102,7 @@ __global__ void mix2_kernel(const float* __restrict__ g, const float* __restrict
     mixed[idx] = ((v0 + v1) + (v2 + v3)) * 0.25f;
 }
 
-// ---- prefill rows (bf16 matmul operands, vectorized float4 + uint2 BF16x4, zero re-read of X!) ----
+// ---- prefill rows (bf16 matmul operands, vectorized float4 + uint2 BF16x4, X read once) ----
 __global__ void mid2_bf16_kernel(const __nv_bfloat16* __restrict__ d, int ldd, __nv_bfloat16* __restrict__ t, float* __restrict__ post, int R, int inject)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -114,7 +114,7 @@ __global__ void mid2_bf16_kernel(const __nv_bfloat16* __restrict__ d, int ldd, _
     else if (inject) post[r * H + (o - RK)] = 2.0f / (1.0f + __expf(-v * 0.25f));
 }
 
-// ---- BF16-residual prefill kernels (X [R, 4, 2048] BF16 -> half the residual DRAM bandwidth!) ----
+// ---- BF16-residual prefill kernels (X [R, 4, 2048] BF16: half the residual DRAM traffic) ----
 __device__ __forceinline__ float4 u2_to_f4(uint2 u)
 {
     float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
@@ -254,7 +254,7 @@ __global__ __launch_bounds__(256) void upmix_bf16_kernel(const __nv_bfloat16* __
     float c[2][4][4] = {};
     constexpr int NKC = RK / UM_KC;
     load(0, 0);
-    // Read already-normalized BF16 nh (half the DRAM bytes of FP32 X + scale + w1!)
+    // Read already-normalized BF16 nh (half the DRAM bytes of FP32 X + scale + w1)
     __nv_bfloat16 nv[UM_BM * UM_BI / 256][4];
     #pragma unroll
     for (int j = 0; j < UM_BM * UM_BI / 256; ++j)

@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Qwen4-35B-A3B Gated DeltaNet (linear attention): causal conv + sequential delta-rule recurrence.
+// Same structure as qwen_gdn.cu (Qwen3.8-Flash-Next) with this model's shapes and fp32 / BF16 inputs instead of the
+// EXL3 fp16 projection parts.
 // Per layer: 16 q/k heads, 32 v heads (v head j reads q/k head j/2), head dim 128, conv kernel 4 over
-// 8192 q|k|v channels. State S[j] is [v=128][k=128] fp32; conv state [8192, 3] fp32.
+// 8192 q|k|v channels. State S[j] is [v=128][k=128] fp32 (2 MB per layer); conv state [8192, 3] fp32.
+// One block per v head, thread i owns row S[j][i][:] in registers. Rows are processed in order:
 //   S = exp(g) S;  v' = beta (v - S k);  S += v' k^T;  o = S q
 //   g = -exp(A_log) softplus(a + dt_bias), beta = sigmoid(b), q,k L2-normalized (eps 1e-6), q * 128^-0.5.
-//   Output: RMSNorm_128(o) * norm_w * sigmoid(z) (plain norm_w, NOT 1+w).
+//   Output: RMSNorm_128(o) * norm_w * sigmoid(z) (plain norm_w, not 1 + w).
+// Speculative chains: verify runs with write_state = 0 (the base state is only read); commit replays the accepted
+// rows on the base state with write_state = 1, or (QWEN4_GDN_FUSED_COMMIT, default) only copies their inputs to the
+// sequence's pending buffers, and the next recurrence launch applies them first (PN below).
+// Segments (blockIdx.y): up to 8 sequences batched in one launch, rows [r0, r0 + T) with their own state; a commit
+// may read its row count from the device (nd[seg], capped at T) so one captured graph serves any acceptance.
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <cstdlib>
@@ -13,8 +21,14 @@ namespace q4gdn {
 
 constexpr int C = 8192, NK = 16, NV = 32, D = 128, MAXSEG = 8;
 
+// PN[g] (null: none): rows of segment g's last chain accepted but not yet applied to S (the fused commit only copied
+// their inputs to PY[g] [rows, C] / PAB[g] [rows, 64]); the decode recurrence kernels apply them to S first, with the
+// commit's arithmetic (commit_row), write S back, then run the segment's rows. The row-parallel prefill kernels do not
+// read PN: the caller flushes pending rows before a step of more than GDN_PEND_ROWS (8) rows.
 struct Segs { int n; int r0[MAXSEG]; int T[MAXSEG]; float* S[MAXSEG]; const float* PY[MAXSEG]; const float* PAB[MAXSEG]; const int* PN[MAXSEG]; };
 
+// Segment fields by a runtime index through a select chain: indexing the by-value parameter array directly puts it
+// in local memory (stack frame + spills in the recurrence kernels).
 template <typename T> __device__ __forceinline__ T pick(const T (&a)[MAXSEG], int g)
 {
     return g == 0 ? a[0] : g == 1 ? a[1] : g == 2 ? a[2] : g == 3 ? a[3] : g == 4 ? a[4] : g == 5 ? a[5] : g == 6 ? a[6] : a[7];
@@ -28,6 +42,9 @@ __device__ __forceinline__ int seg_rows(const Segs& sg, const int* nd, int g)
 __device__ __forceinline__ float to_f32(float v) { return v; }
 __device__ __forceinline__ float to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
 
+// y[t, c] = silu(sum_j w[c, j] * x[t - 3 + j, c]); rows before 0 come from state[c][0..3) (oldest first).
+// grid (C / 256, segments, row blocks of CONV_RT): no recurrence (outputs only read inputs), so rows run in parallel;
+// each thread walks CONV_RT rows of one channel starting from the 3 inputs before its block.
 constexpr int CONV_RT = 16;
 template <typename InT>
 __global__ void conv_kernel(const InT* __restrict__ x, int64_t ldx, const Segs sg,
@@ -53,6 +70,7 @@ __global__ void conv_kernel(const InT* __restrict__ x, int64_t ldx, const Segs s
     }
 }
 
+// state <- last 3 of (state ++ x[0..n)), n = the segment's committed rows
 template <typename InT>
 __global__ void conv_commit_kernel(const InT* __restrict__ x, int64_t ldx, const Segs sg, const int* __restrict__ nd)
 {
@@ -78,6 +96,9 @@ __device__ __forceinline__ float block_sum128(float v, float* red)
 
 __device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1pf(__expf(x)); }
 
+// One row of the recurrence without the output (a pending row of the fused commit): s = thread i's row of S[j], updated
+// in place. The same operations in the same order as the recurrence kernels' loop body, so applying a pending row here
+// is bitwise equal to replaying it with write_state = 1.
 __device__ __forceinline__ void commit_row(float (&s)[D], const float* yt, const float* abt, int j, int kh, int i, float alog, float dtb,
                                            float* qs, float* ks, float* red)
 {
@@ -100,6 +121,8 @@ __device__ __forceinline__ void commit_row(float (&s)[D], const float* yt, const
 }
 __device__ __forceinline__ int pend_rows(const Segs& sg, int g) { const int* pn = pick(sg.PN, g); return pn ? *pn : 0; }
 
+// grid (NV, segments) x 128 threads. y [T, 8192] conv output (q 0..2047 | k 2048..4095 | v 4096..),
+// ab [T, ldab] (a 0..31 | b 32..63), z [T, ldz]; out [T, 4096] (fp32, null when only committing).
 __global__ __launch_bounds__(128) void recur_kernel(
     const float* __restrict__ y, const float* __restrict__ ab, int64_t ldab, const float* __restrict__ z, int64_t ldz,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
@@ -163,6 +186,9 @@ __global__ __launch_bounds__(128) void recur_kernel(
             *(float4*) (Sj + k) = make_float4(s[k], s[k + 1], s[k + 2], s[k + 3]);
 }
 
+// recur_kernel with the state block of head j (128 rows x 128, 64 KB) moved between global and registers through
+// shared memory: coalesced 16-byte loads / stores (each thread otherwise walks its own 512-byte row: 32 rows per warp
+// instruction). Rows padded to 132 floats (conflict-free 16-byte row reads). Same arithmetic (bitwise equal).
 constexpr int SLD = D + 4;
 __global__ __launch_bounds__(128) void recur2_kernel(
     const float* __restrict__ y, const float* __restrict__ ab, int64_t ldab, const float* __restrict__ z, int64_t ldz,
@@ -242,6 +268,13 @@ __global__ __launch_bounds__(128) void recur2_kernel(
     }
 }
 
+// ---- row-parallel recurrence for prefill chunks (> 16 rows a segment) ----
+// Rows of S never interact: row i only needs the shared k_t, q_t, decay and beta of its head. So:
+//   prep_kernel   grid (R, 16 k heads) x 128: normalized q (* 128^-0.5), k; decay = exp(g), beta for the 2 v heads
+//   rows4_kernel  grid (32 v heads, 16 row groups, segments) x 32: LPR = 4 lanes per S row, tokens in order, raw o
+//   onorm_kernel  grid (R, 32) x 128: out = RMSNorm_128(o) * w * sigmoid(z)
+// Same per-row operations as recur_kernel, but the row dot products are summed per lane part and then across the
+// 4 lanes, so the results differ from recur_kernel at rounding level.
 template <typename AbT>
 __global__ __launch_bounds__(128) void prep_kernel(const float* __restrict__ y, const AbT* __restrict__ ab, int64_t ldab,
                                                    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
@@ -264,6 +297,9 @@ __global__ __launch_bounds__(128) void prep_kernel(const float* __restrict__ y, 
     }
 }
 
+// LPR lanes share one S row, lane part p holding its CPL = 32 columns p, p + 4, ... (interleaved); q / k are regrouped
+// per part in shared memory at stride PS = CPL + 4, so the parts' 16-byte reads land in different banks. Token t + 1's
+// inputs are loaded while token t computes.
 constexpr int LPR = 4, CPL = D / LPR;
 __global__ __launch_bounds__(32) void rows4_kernel(const float* __restrict__ y, const float* __restrict__ qk, const float* __restrict__ db,
                                                    const Segs sg, const int* __restrict__ nd, float* __restrict__ out, int write_state)
@@ -351,6 +387,9 @@ __global__ __launch_bounds__(128) void onorm_kernel(const float* in_o, OutT* out
     else out[off + i] = res;
 }
 
+// Fused commit (QWEN4_GDN_FUSED_COMMIT): copy the first nd[g] rows of segment g's recurrence inputs (y [.., C] from
+// row r0, ab [.., 64] at row stride ldab) to its pending buffers and set its pending row count. grid (rows, segments)
+// x 256.
 struct PendPtrs { float* py[MAXSEG]; float* pab[MAXSEG]; int* pn[MAXSEG]; };
 __global__ void pend_copy_kernel(const float* __restrict__ y, const float* __restrict__ ab, int64_t ldab, const Segs sg,
                                  const int* __restrict__ nd, const PendPtrs pp)
@@ -368,6 +407,7 @@ __global__ void pend_copy_kernel(const float* __restrict__ y, const float* __res
 
 }  // namespace q4gdn
 
+// Pending pointers for the next recurrence launch (qwen4_gdn_recur_segs_p), consumed by segs4.
 static struct { int n; const void* py[q4gdn::MAXSEG]; const void* pab[q4gdn::MAXSEG]; const int* pn[q4gdn::MAXSEG]; } g4_pend = {};
 static int segs4(q4gdn::Segs& sg, int n, const int* r0, const int* T, void* const* S)
 {
@@ -448,6 +488,9 @@ int qwen4_gdn_recur_segs(const void* y, const void* ab, int64_t ldab, const void
     for (int g = 0; g < nseg; ++g) tmax = T[g] > tmax ? T[g] : tmax;
     if (tmax <= 16)
     {
+        // decode / verify chains: the row-parallel kernels' extra launches cost more than they save. recur2_kernel
+        // (staged state, one shared-memory-bound block per SM) for small work, recur_kernel for many segments x long
+        // chains; the 16 / 44 thresholds come from qwen_gdn.cu (measured with 48 v heads) and were not re-tuned here.
         const int work = nseg * tmax;
         if (work > (write_state ? 44 : 16))
             q4gdn::recur_kernel<<<dim3(q4gdn::NV, nseg), 128, 0, st>>>((const float*) y, (const float*) ab, ldab, (const float*) z, ldz,

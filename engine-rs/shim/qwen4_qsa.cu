@@ -536,7 +536,7 @@ __device__ __forceinline__ uint32_t f2_bf16x2(float a, float b)
     return *reinterpret_cast<uint32_t*>(&h);
 }
 
-// Native BF16 MMA indexer scoring for prefill (2-3x faster than split_h2 + bf2h2!).
+// Native BF16 MMA indexer scoring for prefill (2-3x faster than split_h2 + bf2h2).
 __global__ __launch_bounds__(128) void score_tc_kernel(const float* __restrict__ qi, const __nv_bfloat16* __restrict__ pooled, int R,
                                                        const int* __restrict__ pos0p, int ld, float* __restrict__ scores)
 {
@@ -592,7 +592,7 @@ __global__ __launch_bounds__(128) void score_tc_kernel(const float* __restrict__
 }
 
 // Fast decode/verify indexer scoring (R <= 8): 1 warp per pooled group (32 lanes x 4 BF16s = 128 dims),
-// reads pooled ONCE per group instead of padded 16-row MMA!
+// reads pooled once per group instead of running a 16-row MMA padded from R rows.
 template <int RM>
 __global__ __launch_bounds__(128) void score_dec_kernel(const float* __restrict__ qi, const __nv_bfloat16* __restrict__ pooled, int R,
                                                         const int* __restrict__ pos0p, int ld, float* __restrict__ scores)

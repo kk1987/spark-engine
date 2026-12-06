@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Qwen4-35B-A3B NVFP4 / FP8 / BF16 linear & MoE kernels for GB10 (sm_121a).
 //   - Load-time quantizers: BF16 -> NVFP4 (E2M1 + UE4M3/16 + F32 scale2), BF16 -> per-row FP8 E4M3
-//   - Decode / verify GEMVs (M <= 64): NVFP4 W4A32, FP8 W8A32, BF16 W16A32 (deterministic, coalesced)
+//   - Decode / verify GEMVs: NVFP4 W4A32, FP8 W8A32, BF16 W16A32 (deterministic, coalesced). They take any M in row
+//     chunks of <= 8; DenseLin uses them for M <= DEC_ROWS (16), and for larger M only for weights with no BF16 copy
+//     (lm_head, verify chains <= 64 rows)
 //   - MoE (256 experts, top-8, H=2048, I=512, NVFP4):
 //     * Router softmax + top-8 + renormalize
 //     * Decode/verify (R <= 32): grouped W4A32 NVFP4 GEMV (zero activation quant error, coalesced)
@@ -127,7 +129,7 @@ __global__ __launch_bounds__(256) void quant_fp8_bf16_kernel(const __nv_bfloat16
 }
 
 // ---- Dynamic per-row NVFP4 activation quantization (for prefill MoE TC) ----
-// 1-pass register-only K=2048 quantizer: 128 threads/row, each thread owns 1 block of 16 elems (zero re-read of x!).
+// 1-pass register-only K=2048 quantizer: 128 threads/row, each thread owns 1 block of 16 elems (x is read once).
 template <typename InT>
 __global__ __launch_bounds__(128) void act_quant_nvfp4_k2048_kernel(const InT* __restrict__ x, int M,
                                                                     uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
@@ -250,7 +252,7 @@ __global__ __launch_bounds__(256) void act_quant_nvfp4_k512_kernel(const InT* __
 
 // ---- Dense Decode GEMVs ----
 
-// NVFP4 W4A32 GEMV: 1 warp per output row for MT=1, or 2 output rows per warp for MT>=2 (halves L1 x-load traffic!).
+// NVFP4 W4A32 GEMV: 1 warp per output row for MT=1, or 2 output rows per warp for MT>=2 (halves the L1 x-load traffic).
 // Each lane processes 16 weights = 8 bytes (uint2) + 1 E4M3 scale per step (256B coalesced warp read).
 template <int MT>
 __global__ __launch_bounds__(128, 6) void nvfp4_gemv_k512(const float* __restrict__ x, int M,
@@ -345,7 +347,7 @@ __global__ __launch_bounds__(128, 6) void nvfp4_gemv_k512(const float* __restric
     }
 }
 
-// NVFP4 W4A32 GEMV for K = 256 (HC up [8192, 256]): 1 half-warp (16 lanes) per row, 8 rows per block!
+// NVFP4 W4A32 GEMV for K = 256 (HC up [8192, 256]): 1 half-warp (16 lanes) per row, 8 rows per block.
 template <int MT>
 __global__ __launch_bounds__(128) void nvfp4_gemv_k256(const float* __restrict__ x, int M,
                                                        const uint8_t* __restrict__ w, const uint8_t* __restrict__ s,
@@ -382,7 +384,7 @@ __global__ __launch_bounds__(128) void nvfp4_gemv_k256(const float* __restrict__
     }
 }
 
-// Split-K NVFP4 GEMV for small N (< 512, e.g. HC down [260, 8192]): 2 rows/warp for MT >= 2 (halves L1 x traffic!).
+// Split-K NVFP4 GEMV for small N (< 512, e.g. HC down [260, 8192]): 2 rows/warp for MT >= 2 (halves the L1 x traffic).
 template <int MT>
 __global__ __launch_bounds__(128, 6) void nvfp4_gemv_splitk(const float* __restrict__ x, int M,
                                                             const uint8_t* __restrict__ w, const uint8_t* __restrict__ s,
@@ -505,7 +507,7 @@ __global__ void splitk_reduce_hc_mid2_kernel(const float* __restrict__ part, int
 }
 
 // Fused HC decode up [8192, 256] NVFP4 GEMV + mix2: 1 half-warp handles all 4 streams for col i,
-// eliminates g [M, 8192] DRAM roundtrip and 80 hc_mix2 kernel launches!
+// so g [M, 8192] never goes to DRAM and no separate hc_mix2 launch runs (2 per layer, 80 per step).
 template <int MT>
 __global__ __launch_bounds__(128, 6) void hc_upmix_nvfp4_kernel(const float* __restrict__ t, int M,
                                                                 const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc,
@@ -558,7 +560,7 @@ __global__ __launch_bounds__(128, 6) void hc_upmix_nvfp4_kernel(const float* __r
     }
 }
 
-// Per-row FP8 E4M3 W8A32 GEMV: 1 row/warp for MT=1, 2 rows/warp for MT>=2 (halves L1 x-load traffic!).
+// Per-row FP8 E4M3 W8A32 GEMV: 1 row/warp for MT=1, 2 rows/warp for MT>=2 (halves the L1 x-load traffic).
 template <int MT>
 __global__ __launch_bounds__(128, 6) void fp8_gemv_k512(const float* __restrict__ x, int M,
                                                         const uint8_t* __restrict__ q, const float* __restrict__ row_scale,
@@ -944,7 +946,7 @@ __global__ __launch_bounds__(128, 6) void moe_up_decode_kernel(
         return;
     }
 
-    // 2-row register batches keep <= 64 regs/thread (4x higher SM occupancy than 4-row unrolled!).
+    // 2-row register batches keep <= 64 regs/thread (4x the SM occupancy of a 4-row unroll).
     for (int r0 = 0; r0 < it.n; r0 += 2)
     {
         bool has1 = (r0 + 1) < it.n;
@@ -1017,7 +1019,7 @@ __global__ __launch_bounds__(128, 6) void moe_up_decode_kernel(
     }
 }
 
-// Decode MoE down (K = I_MOE = 512 -> 1 single coalesced warp load!): 2 output cols/warp, grid (H/8 = 256, Gmax), 128 threads.
+// Decode MoE down (K = I_MOE = 512: one coalesced warp load per row): 2 output cols/warp, grid (H/8 = 256, Gmax), 128 threads.
 __global__ __launch_bounds__(128, 6) void moe_down_decode_kernel(
     const float* __restrict__ h, const uint8_t* __restrict__ w2, const uint8_t* __restrict__ s2, const float* __restrict__ g2,
     const int* __restrict__ G, const Item* __restrict__ items, float* __restrict__ pout)
@@ -1064,9 +1066,10 @@ __global__ __launch_bounds__(128, 6) void moe_down_decode_kernel(
     }
 }
 
-// Prefill MoE gate+up+SwiGLU+rw on native sm_121a mxf4nvf4.block_scale.scale_vec::4X.m16n8k64!
+// Prefill MoE gate+up+SwiGLU+rw on the sm_121a block-scaled FP4 MMA (mxf4nvf4.block_scale.scale_vec::4X.m16n8k64).
 // GR = 64 rows per item; 256 threads = 4 M-warps x 2 N-warps covering 64 rows x 32 cols.
-// Cooperative 2.3 KB smem B-tile staging cuts expert weight DRAM/L2 reads 4x! Writes BF16 h to halve DRAM traffic!
+// The block stages each 2.3 KB B tile in shared memory once for its 4 M-warps (4x fewer expert weight reads from
+// DRAM / L2); h is written in BF16 (half the bytes of FP32).
 __global__ __launch_bounds__(256) void moe_up_tc_kernel(
     const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xs, const float* __restrict__ xrs,
     const uint8_t* __restrict__ w1, const uint8_t* __restrict__ s1, const float* __restrict__ g1,
@@ -1146,7 +1149,7 @@ __global__ __launch_bounds__(256) void moe_up_tc_kernel(
     if (v1) store_row(mr1, tok1, p1, 1);
 }
 
-// Prefill MoE down on native sm_121a mxf4nvf4.block_scale.scale_vec::4X.m16n8k64!
+// Prefill MoE down on the sm_121a block-scaled FP4 MMA (mxf4nvf4.block_scale.scale_vec::4X.m16n8k64).
 // GR = 64 rows per item; 256 threads = 4 M-warps x 2 N-warps covering 64 rows x 64 cols (4 n8 tiles per warp).
 // Writes each pair's row to pout [P, H] BF16 (sorted pair order) and moe_combine_kernel adds a token's 8 rows in slot
 // order, like decode: float atomics into out made the sum order (and greedy prefill) depend on block scheduling. BF16

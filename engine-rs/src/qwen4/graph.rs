@@ -1,4 +1,4 @@
-//! CUDA-graph decoder for Qwen4-35B-A3B (no-spec single-token graph AND DFlash2 speculative graphs).
+//! CUDA-graph decoder for Qwen4-35B-A3B (no-spec single-token graph and DFlash2 speculative graphs).
 use super::dflash::{DFlash, DfState};
 use super::model::{Model, Seq, D};
 use super::spec::{self, SampleParams};
@@ -38,7 +38,7 @@ pub struct Q4Decoder {
 
 impl Q4Decoder {
     /// Capture CUDA graphs bound to `seq` (and `df`/`df_st` when `k >= 1`).
-    /// Caller must run a warm-up eager step before first capture so one-time kernel/RoPE inits have run!
+    /// Caller must run a warm-up eager step before first capture so one-time kernel / RoPE initialization has run.
     pub fn capture(m: &Model, seq: &mut Seq, df: Option<(&DFlash, &DfState)>, k: usize) -> Self {
         let r = (k + 1) as i64;
         let ids_buf = Tensor::zeros([r], (Kind::Int64, dev()));
@@ -122,7 +122,7 @@ impl Q4Decoder {
     }
 
     /// Run one full DFlash2 speculative round:
-    /// verify `[anchor, drafts[0..k]]` -> exact sample/verify -> commit `acc+1` rows -> absorb `acc+1` taps -> propose next `k` drafts!
+    /// verify `[anchor, drafts[0..k]]` -> exact sample/verify -> commit `acc+1` rows -> absorb `acc+1` taps -> propose next `k` drafts.
     /// Returns `(accepted_drafts, emitted_tokens, next_drafts)`.
     pub fn spec_round(
         &self,

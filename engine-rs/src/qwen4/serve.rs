@@ -135,7 +135,7 @@ fn parse_req(v: &Value, limit: i64, vocab: i64) -> Result<Req, String> {
         temperature: v["temperature"].as_f64().unwrap_or(1.0) as f32,
         top_p: v["top_p"].as_f64().unwrap_or(0.95) as f32,
         top_k: v["top_k"].as_i64().unwrap_or(20),
-        seed: v["seed"].as_u64().unwrap_or(1),
+        seed: v["seed"].as_u64().unwrap_or(0),
     };
     Ok(Req { id: v["id"].clone(), prompt, max_new, stop_ids, params, t_queue: Instant::now() })
 }
@@ -273,7 +273,7 @@ pub fn serve(dir: &Path, socket: &Path) {
         let df_st = df.as_ref().map(|_| DfState::new());
         if i == 0 {
             // Warm up both decode (<=16) and BF16+TC prefill (>32) paths before graph capture
-            // so cold cuBLAS/allocator init never penalizes the first user request!
+            // so cuBLAS / allocator initialization does not land on the first request
             let warm_pf: Vec<i64> = (0..40).map(|j| [248045, 846, 198, 9419][j & 3]).collect();
             let _ = m.prefill(&mut seq, &warm_pf, 0);
             m.reset(&mut seq);
@@ -439,7 +439,7 @@ pub fn serve(dir: &Path, socket: &Path) {
         out.push(first);
         intake.conn.send(&json!({"id": req.id, "delta": [first]}));
 
-        // Absorb DFlash2 prompt taps AFTER streaming the first token (cuts TTFT on every request!)
+        // absorb the DFlash2 prompt taps after the first token is streamed (off the TTFT path)
         if let (Some(d), Some(dfs), Some(tp)) = (&df, &st.df_st, taps2) {
             let n = tp.size()[1];
             let p0 = Tensor::from_slice(&[(req.prompt.len() as i64 - n) as i32]).to_device(Device::Cuda(0));

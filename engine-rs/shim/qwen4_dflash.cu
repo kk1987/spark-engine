@@ -141,7 +141,7 @@ __global__ void conv_kernel(const float* __restrict__ x, const float* __restrict
 }
 
 // Causal sliding-window attention for DFlash2 block of n <= 8 rows.
-// Grid (n, HQ), 256 threads (8 warps split the context KV length, warp 0 combines!).
+// Grid (n, HQ), 256 threads (8 warps split the context KV length, warp 0 combines).
 __global__ __launch_bounds__(256) void attn_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ ck, const __nv_bfloat16* __restrict__ cv,
     const __nv_bfloat16* __restrict__ bk, const __nv_bfloat16* __restrict__ bv,
