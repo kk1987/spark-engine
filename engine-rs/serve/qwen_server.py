@@ -165,10 +165,9 @@ class LoggedApp(QwenApp):
         return out, finish, usage, timing
 
 
-o.ToolCalls = QwenToolCalls
-o.App = LoggedApp
-
-if __name__ == "__main__":
+if __name__ == "__main__":      # (qwen4_server imports QwenToolCalls from here)
+    o.ToolCalls = QwenToolCalls
+    o.App = LoggedApp
     defaults = {"--socket": "/tmp/qwen38-serve.sock", "--model-name": "Qwen3.8-Flash-Next", "--vision": "on",
                 "--max-model-len": "1048544", "--max-tokens": "8192", "--canvas-dir": "/dev/shm/qwen38-mm",
                 "--max-image-tokens": "16384", "--max-video-tokens": "12288", "--video-max-frames": "768"}
