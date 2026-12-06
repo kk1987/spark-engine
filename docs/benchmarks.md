@@ -92,9 +92,36 @@ TTFT grows with the number of streams because new requests are admitted between 
 Multi-turn follow-ups reuse the previous turn's state: on a 16K-token conversation the next turn's TTFT with Qwen is
 about 0.3 s instead of a full prefill (prompt checkpoints).
 
-### Qwen4-35B-A3B, 1× DGX Spark
+### Qwen4-35B-A3B, 1× RTX Spark N1X (GB10-class)
 
-<!-- qwen4-bench -->
+Measured on 2026-12-05 on an NVIDIA RTX Spark N1X (GB10-class Blackwell, sm_121, 128 GB unified memory; driver
+620.73.04, CUDA 13.4), not on a DGX Spark, with the default settings (`QWEN4_DENSE_MODE=mixed`, DFlash2 k = 3, KV
+262,144 tokens, one store). Decode with the [method above](#decode-method-deepseek-and-qwen-2026-10-29-v038), median of
+5; the T 1 columns send top-p 1 and get the server's default top-k 20. The engine runs one sequence at a time
+(concurrent requests queue), so only one stream is listed.
+
+| Streams | Prose, greedy, thinking off | Structured, greedy, thinking off | Prose, T 1, thinking on | Structured, T 1, thinking on |
+| --- | --- | --- | --- | --- |
+| 1 | 127.4 tok/s (TTFT 79 ms) | 173.5 tok/s (TTFT 75 ms) | 98.9 tok/s (TTFT 76 ms) | 182.7 tok/s (TTFT 77 ms) |
+
+| Prompt | Prefill time | Prefill speed |
+| --- | --- | --- |
+| 13,460 tokens | 3.00 s | 4,489 tok/s |
+| 13,467 tokens | 2.99 s | 4,509 tok/s |
+| 77,215 tokens | 17.75 s | 4,349 tok/s |
+| 77,285 tokens | 17.73 s | 4,358 tok/s |
+
+Long context (one request per depth: a document of the given length plus a summary request, T 1, top-p 0.95, top-k 20,
+thinking on, 256 output tokens):
+
+| Prompt | Prefill speed | TTFT | Decode |
+| --- | --- | --- | --- |
+| 1,782 tokens | 4,099 tok/s | 0.44 s | 93.5 tok/s |
+| 16,144 tokens | 4,674 tok/s | 3.45 s | 85.0 tok/s |
+| 66,250 tokens | 4,390 tok/s | 15.09 s | 99.3 tok/s |
+| 131,641 tokens | 4,095 tok/s | 32.15 s | 69.9 tok/s |
+
+Startup (load to serving, model files in the page cache): 19 s for the engine, 21 s with the front end.
 
 ### Reproducing
 

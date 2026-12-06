@@ -59,7 +59,16 @@ load and prefilled in BF16, DFlash2 drafts (k = 3) verified in one CUDA graph pe
 / top_p sampling. One sequence at a time, 262,144-token KV budget by default, text only. Details:
 [docs/features.md](docs/features.md#qwen4-35b-a3b-one-node), [docs/qwen4-switches.md](docs/qwen4-switches.md).
 
-<!-- qwen4-bench -->
+Measured on 2026-12-05 on an NVIDIA RTX Spark N1X (GB10-class, sm_121; not a DGX Spark), default settings, one
+stream ([docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b-1-rtx-spark-n1x-gb10-class)):
+
+| Qwen4-35B-A3B | |
+| --- | --- |
+| **Decode — prose / structured, greedy, thinking off** | 127.4 / 173.5 tok/s |
+| **Decode — prose / structured, T 1, thinking on** | 98.9 / 182.7 tok/s |
+| **Prefill** | ~4,500 tok/s (13K prompts), ~4,350 tok/s (77K), ~4,100 tok/s (131K) |
+| **TTFT** (short prompt) | ~80 ms |
+| **Startup** (load → serving) | ~21 s |
 
 ### DeepSeek-V4.1-Flash on v0.3.16 (2026-11-28)
 

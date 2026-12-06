@@ -84,9 +84,34 @@ TTFT 随流数增加而增长，因为新请求是在正在运行的请求的 de
 多轮对话的后续轮次会复用上一轮的状态：在 16K token 的对话中，Qwen 下一轮的 TTFT 约为 0.3 s，而无需完整 prefill
 （提示词检查点）。
 
-### Qwen4-35B-A3B，1× DGX Spark
+### Qwen4-35B-A3B，1× RTX Spark N1X（GB10 级）
 
-<!-- qwen4-bench -->
+2026-12-05 在 NVIDIA RTX Spark N1X（GB10 级 Blackwell，sm_121，128 GB 统一内存；驱动 620.73.04，CUDA 13.4）上测得，
+不是 DGX Spark；默认设置（`QWEN4_DENSE_MODE=mixed`，DFlash2 k = 3，KV 262,144 token，一个 store）。解码用
+[上面的方法](#解码测速方法deepseek-与-qwen2026-10-29v038)，5 次取中位数；T 1 两列请求里 top-p 为 1，top-k 用服务端默认的 20。
+引擎同一时间只跑一个序列（并发请求排队），所以只列单路。
+
+| 流数 | prose，贪心、关思考 | structured，贪心、关思考 | prose，T 1、开思考 | structured，T 1、开思考 |
+| --- | --- | --- | --- | --- |
+| 1 | 127.4 tok/s（TTFT 79 ms） | 173.5 tok/s（TTFT 75 ms） | 98.9 tok/s（TTFT 76 ms） | 182.7 tok/s（TTFT 77 ms） |
+
+| 提示词 | Prefill 时间 | Prefill 速度 |
+| --- | --- | --- |
+| 13,460 token | 3.00 s | 4,489 tok/s |
+| 13,467 token | 2.99 s | 4,509 tok/s |
+| 77,215 token | 17.75 s | 4,349 tok/s |
+| 77,285 token | 17.73 s | 4,358 tok/s |
+
+长上下文（每个深度一个请求：给定长度的文档加一句总结要求，T 1，top-p 0.95，top-k 20，开思考，输出 256 token）：
+
+| 提示词 | Prefill 速度 | TTFT | 解码 |
+| --- | --- | --- | --- |
+| 1,782 token | 4,099 tok/s | 0.44 s | 93.5 tok/s |
+| 16,144 token | 4,674 tok/s | 3.45 s | 85.0 tok/s |
+| 66,250 token | 4,390 tok/s | 15.09 s | 99.3 tok/s |
+| 131,641 token | 4,095 tok/s | 32.15 s | 69.9 tok/s |
+
+启动（加载到可服务，模型文件已在页缓存中）：引擎 19 s，加上前端 21 s。
 
 ### 复现
 
