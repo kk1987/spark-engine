@@ -11,7 +11,8 @@ MoE 模型（带投机解码、支持 1M token 上下文）和一个较小的 Mo
 - **DeepSeek-V4.1-Flash**（官方 MXFP4/FP8 检查点，`-1017`）：**三台 DGX Spark**，DSpark 投机解码、Engram 表从 NVMe
   流式读取、图片输入；
 - **Qwen3.8-Flash-Next**（EXL3 4-bit）：**单台 DGX Spark**，原生 MTP 草稿、图片/视频输入、完整混合架构；
-- **Qwen4-35B-A3B**（RadixArk 的 NVFP4 检查点）：**单台 DGX Spark**，配 DFlash2 草稿器（只处理文本，同一时间一个序列）。
+- **Qwen4-35B-A3B**（RadixArk 的 NVFP4 检查点）：**单台 GB10 级机器**（DGX Spark 或 RTX Spark N1X），配 DFlash2 草稿器
+  （只处理文本，同一时间一个序列；只在 Linux 下的 RTX Spark N1X 上测试过，尚未在 DGX Spark / DGX OS 上运行）。
 
 所有影响性能的部分都是本项目自研代码——EXL3 的 GEMM/MoE 内核、GDN/KDA 线性注意力与稀疏注意力内核、投机解码状态机、
 RDMA all-reduce、FP8 KV、NVMe 前缀缓存、服务前端。只链接 PyTorch 的 libtorch（张量胶水、cuBLAS、NCCL）和 EXL3 反量化

@@ -11,9 +11,10 @@ pub struct SampleParams {
     pub seed: u64,
 }
 
+/// Greedy, with the request defaults of serve.rs for the rest (seed 0 = a request without a seed).
 impl Default for SampleParams {
     fn default() -> Self {
-        SampleParams { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 }
+        SampleParams { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 0 }
     }
 }
 

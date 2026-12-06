@@ -15,6 +15,10 @@
 | 系统库 | `libibverbs-dev` | RDMA all-reduce |
 | 工具 | `git`、`curl`、`patch`、`ninja`（pip） | |
 
+Qwen4 内核（`shim/qwen4_*.cu`）只用 CUDA 13.4 构建和测试过（在 RTX Spark N1X 上）。它们用到 `cvt` 的 `.e2m1x2` /
+`.e4m3x2` 转 `f16x2` 形式，以及 `sm_121a` 的块缩放 `mma` `.kind::mxf4nvf4`，PTX ISA 9.0（CUDA 13.0）已经包含这些指令，
+所以用 CUDA 13.0 构建应该可行，但没有实际跑过。
+
 ## 步骤
 
 ```bash

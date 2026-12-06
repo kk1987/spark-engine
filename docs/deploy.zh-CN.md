@@ -7,10 +7,10 @@
 
 | | GLM-5.3-Flash | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
 | --- | --- | --- | --- |
-| 机器 | 2× DGX Spark（GB10），每台 128 GB 统一内存；或 3×（TP3） | 1× DGX Spark | 1× DGX Spark |
+| 机器 | 2× DGX Spark（GB10），每台 128 GB 统一内存；或 3×（TP3） | 1× DGX Spark | 1× GB10 级机器（DGX Spark 或 RTX Spark N1X） |
 | 互连 | 两台 Spark 的两个 ConnectX-7 QSFP 端口直连（2 × 200 Gb/s RoCE） | — | — |
 | 磁盘 | 每个节点约 170 GB（checkpoint 164 GB + 草稿模型 2.2 GB），两个节点路径相同 | 约 101 GB（含一个运行时从 NVMe 读取的 39 GB n-gram 嵌入表） | 约 45 GB（checkpoint 44 GB，含运行时从 NVMe 读取的 FP8 n-gram 嵌入表，+ 草稿模型 0.75 GB） |
-| 软件 | DGX OS 7 / Ubuntu 24.04 aarch64，支持 CUDA 13 的 NVIDIA 驱动，Python 3.12 | 同左 | 同左 |
+| 软件 | DGX OS 7 / Ubuntu 24.04 aarch64，支持 CUDA 13 的 NVIDIA 驱动，Python 3.12 | 同左 | 同左；只在 Linux 下的 RTX Spark N1X 上测试过（驱动 620.73.04，CUDA 13.4），没有在 DGX OS 上跑过 |
 
 两个模型都会占用 128 GB 中的大部分：每台机器同一时间只运行一个模型，GPU 上不要运行其他任务。引擎在启动时根据空闲内存确定
 KV 缓存大小；服务期间请保持至少 8 GB `MemAvailable`（GB10 的内存与 CPU 共享，耗尽可能导致机器卡死）。Qwen 和 Qwen4 的启动脚本内置内存保护（`QWEN_MEMGUARD_GIB` / `QWEN4_MEMGUARD_GIB`，默认 8）。
@@ -78,7 +78,7 @@ PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models
 ```
 
 脚本固定了引擎测试时使用的版本（revision）。GLM 的 DFlash2 草稿模型的许可证为 CC BY-NC-ND 4.0（仅限非商业用途）；
-Qwen4 草稿模型的许可见其模型卡。
+Qwen4 草稿模型的仓库没有声明许可证（见 [THIRD_PARTY.md](../THIRD_PARTY.md)）。
 
 ## 5. 设置
 

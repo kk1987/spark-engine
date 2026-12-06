@@ -47,7 +47,7 @@
 | `QWEN4_MODEL` | `/models/Qwen4-35B-A3B-NVFP4` | Qwen4-35B-A3B NVFP4 checkpoint 目录。 |
 | `QWEN4_DFLASH_MODEL` | `/models/Qwen4-35B-A3B-Dflash2` | DFlash2 草稿模型目录；`none` = 不做推测解码。 |
 | `QWEN4_SERVED_NAME` | `qwen4-35b-a3b` | API 返回的模型名。 |
-| `QWEN4_MEMGUARD_GIB` | `QWEN_MEMGUARD_GIB`，否则 `8` | 当 `MemAvailable` 低于该 GiB 数时，Qwen4 启动脚本会停止引擎（`0` = 关闭）。 |
+| `QWEN4_MEMGUARD_GIB` | `8` | 当 `MemAvailable` 低于该 GiB 数时，Qwen4 启动脚本会停止引擎（`0` = 关闭）。 |
 | `QWEN4_DEFAULT_TEMPERATURE`、`QWEN4_DEFAULT_TOP_P`、`QWEN4_DEFAULT_TOP_K` | `1.0`、`0.95`、`20` | 请求未给出时 Qwen4 使用的采样参数。 |
 | `SPARK_COMPACT` | `1` | GLM 或 DeepSeek 启动后执行一次主机内存规整（每个节点）（避免统一内存上的页迁移卡顿）。 |
 | `GLM53_HOST_REGISTER` | `1` | pinned 主机暂存缓冲使用匿名页 + `cudaHostRegister`（内核内存规整从不隔离）；`0` = `cudaHostAlloc`。两个模型通用。 |

@@ -2,7 +2,7 @@
 
 spark-engine 是一个 Rust 程序（`spark-engine`），包含四条模型路径：`serve` 在两台或三台 DGX Spark 上运行 GLM-5.3-Flash，
 `ds41-serve` 在三台上运行 DeepSeek-V4.1-Flash，`qwen-serve` 和 `qwen4-serve` 分别在一台上运行 Qwen3.8-Flash-Next 和
-Qwen4-35B-A3B。运行哪个模型、用几个节点、
+Qwen4-35B-A3B（Qwen4 面向任意 GB10 级机器，只在 RTX Spark N1X 上测试过，没有在 DGX Spark 上跑过）。运行哪个模型、用几个节点、
 开哪些开关都只由配置决定（启动脚本、profile、`spark.env`），从不分别构建。每条路径前面各有一个 Python 进程，负责提供 OpenAI API，处理分词、
 聊天模板、推理内容解析、工具调用解析和媒体解码，并通过 Unix socket 与引擎通信。
 

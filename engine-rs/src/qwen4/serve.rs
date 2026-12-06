@@ -12,7 +12,7 @@
 //! state cannot rewind, so only exact prefixes reuse). A prompt no store holds a prefix of takes the least recently used.
 use super::dflash::{DFlash, DfState, DF_WIN};
 use super::graph::Q4Decoder;
-use super::model::{prefill_macro, LayerState, Model, Seq, EOS, IM_END};
+use super::model::{prefill_macro, LayerState, Model, Seq, EOS, IM_END, IM_START, WARM_PROMPT};
 use super::spec::{self, SampleParams};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -24,7 +24,6 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 use tch::{Device, Tensor};
 
-const IM_START: i64 = 248045;
 /// Prompt tokens prefilled between two drains of the request lines (rounded to whole QWEN4_PREFILL_MACRO chunks, so a
 /// pieced prefill runs the same chunks as one call): ~2 s at ~4500 tok/s.
 const PIECE_TOKENS: i64 = 8192;
@@ -150,9 +149,16 @@ impl Intake {
     /// Handle one line from the front end, idle or while a request runs (`active`: its id and the positions its store
     /// holds; `decoding`: past its prefill; `held`: the positions all stores hold).
     fn handle(&mut self, line: &str, active: Option<(&Value, i64)>, decoding: bool, held: i64) -> Ctl {
+        // An unparsable line has no id to answer to (the reply has none, as in the other serve loops). The front end writes
+        // every line with json.dumps, so no request of it waits on such a line; its reader drops replies without a known
+        // id, so the error is logged here too.
         let v: Value = match serde_json::from_str(line.trim()) {
             Ok(v) => v,
-            Err(e) => { self.conn.send(&json!({"done": true, "error": format!("bad json: {e}")})); return Ctl::Go; }
+            Err(e) => {
+                eprintln!("[qwen4-serve] bad request line ({e}): {:.200}", line.trim());
+                self.conn.send(&json!({"done": true, "error": format!("bad json: {e}")}));
+                return Ctl::Go;
+            }
         };
         if v.get("shutdown").is_some() { return Ctl::Shutdown; }
         // a new front end (or the current one gone): the queued and running requests have no client any more. A stale
@@ -234,9 +240,13 @@ fn prefill_pieces(m: &Model, seq: &mut Seq, ids: &[i64], taps: usize, intake: &m
     }
 }
 
+/// Where to checkpoint a prompt: the position of its last `<|im_start|>` when more than `min_len` tokens precede it. With
+/// a generation prompt that is the token opening the assistant turn (`...<|im_end|>\n<|im_start|>assistant\n<think>`),
+/// so the checkpoint holds everything before the turn being generated: the next request of a multi-turn chat repeats
+/// exactly that, while its re-rendered copy of this assistant turn need not match the generated tokens (and so the live
+/// history after them).
 fn find_ckpt_boundary(prompt: &[i64], min_len: usize) -> Option<usize> {
     if prompt.len() < min_len + 8 { return None; }
-    // Last <|im_start|> before the final assistant generation prompt (e.g. ...<|im_end|>\n<|im_start|>assistant\n<think>)
     let mut pos = prompt.len().saturating_sub(1);
     while pos > min_len {
         if prompt[pos] == IM_START {
@@ -274,18 +284,19 @@ pub fn serve(dir: &Path, socket: &Path) {
         if i == 0 {
             // Warm up both decode (<=16) and BF16+TC prefill (>32) paths before graph capture
             // so cuBLAS / allocator initialization does not land on the first request
-            let warm_pf: Vec<i64> = (0..40).map(|j| [248045, 846, 198, 9419][j & 3]).collect();
+            let wl = WARM_PROMPT.len();
+            let warm_pf: Vec<i64> = (0..40).map(|j| WARM_PROMPT[j % wl]).collect();
             let _ = m.prefill(&mut seq, &warm_pf, 0);
             m.reset(&mut seq);
-            let (_, taps) = m.prefill(&mut seq, &[248045, 846, 198, 9419], if df.is_some() { 4 } else { 0 });
+            let (_, taps) = m.prefill(&mut seq, &WARM_PROMPT, if df.is_some() { wl } else { 0 });
             if let (Some(d), Some(st), Some(tp)) = (&df, &df_st, taps) {
                 let p0 = Tensor::from_slice(&[0i32]).to_device(Device::Cuda(0));
                 d.absorb_dev(st, &tp, &p0, tp.size()[1]);
                 let mut b = vec![d.mask_id; eff_k + 1];
-                b[0] = 9419;
+                b[0] = WARM_PROMPT[wl - 1];
                 let blk = Tensor::from_slice(&b).to_device(Device::Cuda(0));
-                let anc = Tensor::from_slice(&[9419i64]).to_device(Device::Cuda(0));
-                let p1 = Tensor::from_slice(&[4i32]).to_device(Device::Cuda(0));
+                let anc = Tensor::from_slice(&[WARM_PROMPT[wl - 1]]).to_device(Device::Cuda(0));
+                let p1 = Tensor::from_slice(&[wl as i32]).to_device(Device::Cuda(0));
                 let _ = d.propose_dev(&m, st, &blk, &anc, &p1, eff_k);
                 st.reset();
             }
@@ -352,20 +363,17 @@ pub fn serve(dir: &Path, socket: &Path) {
         let mut best_lru = u64::MAX;
         for (si, st) in stores.iter().enumerate() {
             // Exact extension of live history (must leave >= 1 token to prefill so we get logits)
-            if !st.seq.tokens.is_empty() && st.seq.tokens.len() < req.prompt.len() && req.prompt.starts_with(&st.seq.tokens) {
-                if st.seq.tokens.len() > best_hit {
-                    best_hit = st.seq.tokens.len();
-                    best_si = si;
-                    use_ckpt = false;
-                }
+            if !st.seq.tokens.is_empty() && st.seq.tokens.len() < req.prompt.len() && req.prompt.starts_with(&st.seq.tokens)
+                && st.seq.tokens.len() > best_hit {
+                best_hit = st.seq.tokens.len();
+                best_si = si;
+                use_ckpt = false;
             }
             if let Some(ck) = &st.ckpt {
-                if !ck.ids.is_empty() && ck.ids.len() < req.prompt.len() && req.prompt.starts_with(&ck.ids) {
-                    if ck.ids.len() > best_hit {
-                        best_hit = ck.ids.len();
-                        best_si = si;
-                        use_ckpt = true;
-                    }
+                if !ck.ids.is_empty() && ck.ids.len() < req.prompt.len() && req.prompt.starts_with(&ck.ids) && ck.ids.len() > best_hit {
+                    best_hit = ck.ids.len();
+                    best_si = si;
+                    use_ckpt = true;
                 }
             }
             if best_hit == 0 && st.used < best_lru {

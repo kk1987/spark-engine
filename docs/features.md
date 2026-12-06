@@ -2,7 +2,7 @@
 
 spark-engine is one Rust program (`spark-engine`) with four model paths: `serve` runs GLM-5.3-Flash on two or three
 DGX Sparks, `ds41-serve` runs DeepSeek-V4.1-Flash on three, `qwen-serve` runs Qwen3.8-Flash-Next and `qwen4-serve`
-Qwen4-35B-A3B on one. Which model,
+Qwen4-35B-A3B on one (Qwen4: any GB10-class machine; tested on an RTX Spark N1X, not on a DGX Spark). Which model,
 how many nodes and which switches are configuration only (start scripts, profiles, `spark.env`), never separate builds. A Python process in front of each speaks the OpenAI API, owns tokenization,
 chat templates, reasoning parsing, tool-call parsing and media decoding, and talks to the engine over a Unix socket.
 

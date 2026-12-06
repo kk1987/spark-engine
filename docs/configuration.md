@@ -48,7 +48,7 @@ Three layers of settings:
 | `QWEN4_MODEL` | `/models/Qwen4-35B-A3B-NVFP4` | Qwen4-35B-A3B NVFP4 checkpoint directory. |
 | `QWEN4_DFLASH_MODEL` | `/models/Qwen4-35B-A3B-Dflash2` | DFlash2 drafter directory; `none` = no speculative decoding. |
 | `QWEN4_SERVED_NAME` | `qwen4-35b-a3b` | Model name reported by the API. |
-| `QWEN4_MEMGUARD_GIB` | `QWEN_MEMGUARD_GIB`, else `8` | The Qwen4 launcher stops the engine if `MemAvailable` drops below this many GiB (`0` = off). |
+| `QWEN4_MEMGUARD_GIB` | `8` | The Qwen4 launcher stops the engine if `MemAvailable` drops below this many GiB (`0` = off). |
 | `QWEN4_DEFAULT_TEMPERATURE`, `QWEN4_DEFAULT_TOP_P`, `QWEN4_DEFAULT_TOP_K` | `1.0`, `0.95`, `20` | Qwen4 sampling defaults for requests that omit them. |
 | `SPARK_COMPACT` | `1` | Compact host memory once after GLM or DeepSeek starts (every node) (avoids page-migration stalls on unified memory). |
 | `GLM53_HOST_REGISTER` | `1` | Pinned host staging buffers as anonymous pages + `cudaHostRegister` (kernel compaction never isolates them); `0` = `cudaHostAlloc`. Both models. |

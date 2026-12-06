@@ -13,8 +13,9 @@ models through one OpenAI-compatible API, with speculative decoding and 1M-token
   speculative decoding, Engram tables streamed from NVMe and image input;
 - **Qwen3.8-Flash-Next** (EXL3 4-bit) on **one DGX Spark**, with native MTP drafting, image/video input and the full
   hybrid stack;
-- **Qwen4-35B-A3B** (RadixArk's NVFP4 checkpoint) on **one DGX Spark**, with the DFlash2 drafter (text only, one
-  sequence at a time).
+- **Qwen4-35B-A3B** (RadixArk's NVFP4 checkpoint) on **one GB10-class machine** (DGX Spark or RTX Spark N1X), with
+  the DFlash2 drafter (text only, one sequence at a time; tested on an RTX Spark N1X under Linux, not yet on a DGX
+  Spark / DGX OS).
 
 Everything that matters for performance is the project's own code — the EXL3 GEMM/MoE kernels, the GDN/KDA linear-attention
 and sparse-attention kernels, the speculative-decoding state machine, the RDMA all-reduce, FP8 KV, the NVMe prefix cache
@@ -51,7 +52,7 @@ clock sampled every second, no throttling recorded); GLM's column is older (DGX 
 "Prose" = a long explanation (lower draft acceptance); "structured" = counting 1–200 (high acceptance). Decode speed depends on the text
 because of speculation.
 
-### Qwen4-35B-A3B on one DGX Spark
+### Qwen4-35B-A3B on one GB10-class machine
 
 40 layers (30 gated DeltaNet + 10 QSA sparse attention), 256-expert top-8 MoE, 4-stream hyper-connections and one
 n-gram embedding layer; routed experts in the checkpoint's NVFP4, dense layers decoded from NVFP4 / FP8 copies made at

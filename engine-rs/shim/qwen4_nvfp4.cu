@@ -1084,6 +1084,9 @@ __global__ void gate_scale_kernel(const InT* __restrict__ gl, int64_t ldg, int c
 // ---- Grouped NVFP4 MoE (256 experts, top-8, H=2048, I=512) ----
 struct Item { int e, off, n, pad; };
 
+// Sort the P = rows x top-k (token, expert) pairs by expert into items of <= GR rows. The order of one expert's pairs
+// (the atomicAdd on fill) varies between runs; that is harmless because every pair row is computed on its own and
+// pairmap / prow carry it back to its token and slot.
 __global__ __launch_bounds__(256) void moe_group_kernel(const int64_t* __restrict__ idx, int P, int GR, int* __restrict__ G,
                                                         Item* __restrict__ items, int* __restrict__ pairmap, int* __restrict__ prow)
 {
@@ -1380,8 +1383,8 @@ __global__ __launch_bounds__(256) void moe_up_tc_kernel(
 // Prefill MoE down on the sm_121a block-scaled FP4 MMA (mxf4nvf4.block_scale.scale_vec::4X.m16n8k64).
 // GR = 64 rows per item; 256 threads = 4 M-warps x 2 N-warps covering 64 rows x 64 cols (4 n8 tiles per warp).
 // Writes each pair's row to pout [P, H] BF16 (sorted pair order) and moe_combine_kernel adds a token's 8 rows in slot
-// order, like decode: float atomics into out made the sum order (and greedy prefill) depend on block scheduling. BF16
-// rows (far below the NVFP4 error of h) cost no prefill speed vs. the atomics; FP32 rows cost 3%. Grid (H/64 = 32, Gmax).
+// order, like decode, so the sum order (and greedy prefill) does not depend on block scheduling as float atomics into
+// out would. BF16 rows are far below the NVFP4 error of h; FP32 rows measured 3% slower prefill. Grid (H/64 = 32, Gmax).
 __global__ __launch_bounds__(256) void moe_down_tc_kernel(
     const uint8_t* __restrict__ hc, const uint8_t* __restrict__ hs, const float* __restrict__ hrs,
     const uint8_t* __restrict__ w2, const uint8_t* __restrict__ s2, const float* __restrict__ g2,

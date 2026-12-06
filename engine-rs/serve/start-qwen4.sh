@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Qwen4-35B-A3B on one DGX Spark: engine `spark-engine qwen4-serve` + OpenAI-compatible front end on $SPARK_PORT, and a
+# Qwen4-35B-A3B on one GB10-class machine (DGX Spark or RTX Spark N1X): engine `spark-engine qwen4-serve` + OpenAI-compatible front end on $SPARK_PORT, and a
 # memory guard that stops the engine if MemAvailable falls below QWEN4_MEMGUARD_GIB (default 8; 0 = off).
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -19,7 +19,7 @@ rm -f /tmp/spark-qwen4-engine.log
 ) > /tmp/spark-qwen4-engine.log 2>&1 &
 echo $! > /tmp/spark-qwen4-engine.pid
 
-limit=${QWEN4_MEMGUARD_GIB:-${QWEN_MEMGUARD_GIB:-8}}
+limit=${QWEN4_MEMGUARD_GIB:-8}
 if (( limit > 0 )); then
   (
     pid=$(cat /tmp/spark-qwen4-engine.pid)

@@ -75,7 +75,7 @@ pub struct DFlash {
     sel_hidden: DenseLin,  // [256, 2048]
     sel_pred: Tensor,      // [248320, 256] BF16
     sel_succ: Tensor,      // [248320, 256] BF16
-    draft_head: DenseLin,  // [248320, 2048] NVFP4 (full vocab, 286 MB -> 1.1 ms)
+    draft_head: DenseLin,  // [248320, 2048] NVFP4 (full vocab, 286 MB)
     pub mask_id: i64,
     /// Draft block (anchor + mask slots): a round proposes at most `block_size - 1` tokens.
     pub block_size: usize,
@@ -138,7 +138,7 @@ impl DFlash {
             });
         }
 
-        // the target's lm_head as the draft head, NVFP4 (QWEN4_DFLASH_FP4=0: FP8): 286 MB, ~1.1 ms per full-vocab draft
+        // the target's lm_head as the draft head, NVFP4 (QWEN4_DFLASH_FP4=0: FP8): 286 MB; propose 2.14 vs. 3.19 ms per k = 3 round
         let tck = Checkpoint::open(target_dir, dev);
         let lm_w = tck.get("lm_head.weight").to_kind(Kind::BFloat16).contiguous();
         let draft_head = DenseLin::from_bf16(lm_w, fp4, false);

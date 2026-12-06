@@ -1,6 +1,6 @@
 //! CUDA-graph decoder for Qwen4-35B-A3B (no-spec single-token graph and DFlash2 speculative graphs).
 use super::dflash::{DFlash, DfState};
-use super::model::{Model, Seq, D};
+use super::model::{Model, Seq, D, PLE_HEADS, PLE_W, TAP_LAYERS, WARM_PROMPT};
 use super::spec::{self, SampleParams};
 use crate::tp::graph;
 use std::path::Path;
@@ -43,7 +43,7 @@ impl Q4Decoder {
         let r = (k + 1) as i64;
         let ids_buf = Tensor::zeros([r], (Kind::Int64, dev()));
         let pos_buf = Tensor::zeros([1], (Kind::Int, dev()));
-        let ple_buf = Tensor::zeros([r * 16, 128], (Kind::Uint8, dev()));
+        let ple_buf = Tensor::zeros([r * PLE_HEADS, PLE_W], (Kind::Uint8, dev()));
 
         if k == 0 {
             let (verify_g, logits) = capture_shared(|| {
@@ -57,7 +57,7 @@ impl Q4Decoder {
         }
 
         let (df, df_st) = df.expect("k >= 1 requires DFlash2");
-        let taps_buf = Tensor::zeros([5, r, D], (Kind::Float, dev()));
+        let taps_buf = Tensor::zeros([TAP_LAYERS.len() as i64, r, D], (Kind::Float, dev()));
         let (verify_g, logits) = capture_shared(|| {
             m.step_dev(seq, &ids_buf, &ple_buf, &pos_buf, false, Some(&taps_buf), false)
         });
@@ -106,7 +106,7 @@ impl Q4Decoder {
         let ple_host = m.ple.pack_for_seq(seq, &[tok]);
         put(&self.ids_buf, &Tensor::from_slice(&[tok]).to_device(dev()));
         put(&self.pos_buf, &Tensor::from_slice(&[seq.pos as i32]).to_device(dev()));
-        put(&self.ple_buf, &Tensor::from_slice(&ple_host).view([16, 128]).to_device(dev()));
+        put(&self.ple_buf, &Tensor::from_slice(&ple_host).view([PLE_HEADS, PLE_W]).to_device(dev()));
         self.verify_g.replay();
         seq.pos += 1;
         seq.tokens.push(tok);
@@ -148,7 +148,7 @@ impl Q4Decoder {
         let cur_pos = seq.pos;
         put(&self.ids_buf, &Tensor::from_slice(&inp).to_device(dev()));
         put(&self.pos_buf, &Tensor::from_slice(&[cur_pos as i32]).to_device(dev()));
-        put(&self.ple_buf, &Tensor::from_slice(&ple_host).view([(k as i64 + 1) * 16, 128]).to_device(dev()));
+        put(&self.ple_buf, &Tensor::from_slice(&ple_host).view([(k as i64 + 1) * PLE_HEADS, PLE_W]).to_device(dev()));
         self.verify_g.replay();
         let t2 = if prof { tch::Cuda::synchronize(0); std::time::Instant::now() } else { t0 };
 
@@ -188,7 +188,10 @@ pub fn cli_spec(model_dir: &Path, dflash_arg: &str, ids_csv: &str, max_new: usiz
     let _guard = tch::no_grad_guard();
     let prompt: Vec<i64> = if let Some(n_str) = ids_csv.strip_prefix("len:") {
         let n: usize = n_str.parse().unwrap();
-        let seed_toks = [248045i64, 846, 198, 9419, 104811, 104136, 100158, 31495, 99222, 19863, 115203, 1773, 220, 97237, 99486, 103765];
+        // `len:<n>`: a synthetic n-token prompt cycling `<|im_start|>user\nHello` and 12 arbitrary text tokens
+        // (应在 报警 防范 " avant" 理由 _DR 打赢 search " " 用户 输入 的内容)
+        let seed_toks = [WARM_PROMPT[0], WARM_PROMPT[1], WARM_PROMPT[2], WARM_PROMPT[3],
+                         104811, 104136, 100158, 31495, 99222, 19863, 115203, 1773, 220, 97237, 99486, 103765];
         (0..n).map(|i| seed_toks[i % seed_toks.len()]).collect()
     } else {
         ids_csv.split(',').filter(|s| !s.is_empty()).map(|s| s.trim().parse().unwrap()).collect()
@@ -197,7 +200,7 @@ pub fn cli_spec(model_dir: &Path, dflash_arg: &str, ids_csv: &str, max_new: usiz
     let df = (k > 0 && dflash_arg != "none").then(|| DFlash::load(Path::new(dflash_arg), model_dir));
     // like qwen4-serve: no drafter means plain decode, and a round drafts at most block_size - 1 tokens
     let k = df.as_ref().map_or(0, |d| k.min(d.block_size - 1));
-    let kv_cap = (((prompt.len() + max_new + 1024).max(16384) + 3) / 4 * 4) as i64;
+    let kv_cap = (prompt.len() + max_new + 1024).max(16384).next_multiple_of(4) as i64;
     let pool = m.new_kv_pool(kv_cap);
     let mut seq = m.new_seq_in(&pool, 0, kv_cap);
     let df_st = df.as_ref().map(|_| DfState::new());
@@ -211,7 +214,7 @@ pub fn cli_spec(model_dir: &Path, dflash_arg: &str, ids_csv: &str, max_new: usiz
         eprintln!("[qwen4-spec] eager prefill prompt={} ({:.1} ms, {:.1} tok/s)",
                   prompt.len(), prefill_ms, prompt.len() as f64 * 1000.0 / prefill_ms);
         let _ = logits;
-        let step_ids: Vec<i64> = (0..(k + 1)).map(|i| 9419 + i as i64).collect();
+        let step_ids: Vec<i64> = (0..(k + 1)).map(|i| WARM_PROMPT[3] + i as i64).collect();   // any k + 1 ids
         for _ in 0..max_new.min(4) {
             let _ = m.step(&mut seq, &step_ids, true, None);
         }
@@ -220,16 +223,17 @@ pub fn cli_spec(model_dir: &Path, dflash_arg: &str, ids_csv: &str, max_new: usiz
 
     // Warm-up eager pass (initializes RoPE tables + dynamic smem attributes before graph capture)
     {
-        let (lg, taps) = m.prefill(&mut seq, &[248045, 846, 198, 9419], if df.is_some() { 4 } else { 0 });
+        let wl = WARM_PROMPT.len();
+        let (lg, taps) = m.prefill(&mut seq, &WARM_PROMPT, if df.is_some() { wl } else { 0 });
         let _ = lg;
         if let (Some(d), Some(st), Some(tp)) = (&df, &df_st, taps) {
             let p0 = Tensor::from_slice(&[0i32]).to_device(dev());
             d.absorb_dev(st, &tp, &p0, tp.size()[1]);
             let mut b = vec![d.mask_id; k + 1];
-            b[0] = 9419;
+            b[0] = WARM_PROMPT[wl - 1];
             let blk = Tensor::from_slice(&b).to_device(dev());
-            let anc = Tensor::from_slice(&[9419i64]).to_device(dev());
-            let p1 = Tensor::from_slice(&[4i32]).to_device(dev());
+            let anc = Tensor::from_slice(&[WARM_PROMPT[wl - 1]]).to_device(dev());
+            let p1 = Tensor::from_slice(&[wl as i32]).to_device(dev());
             let _ = d.propose_dev(&m, st, &blk, &anc, &p1, k);
             st.reset();
         }
@@ -241,7 +245,7 @@ pub fn cli_spec(model_dir: &Path, dflash_arg: &str, ids_csv: &str, max_new: usiz
     tch::Cuda::synchronize(0);
     eprintln!("[qwen4-spec] captured k={k} graphs in {:.2}s", tg.elapsed().as_secs_f64());
 
-    let params = SampleParams { temperature: temp, top_p: 0.95, top_k: 20, seed: 1 };
+    let params = SampleParams { temperature: temp, ..SampleParams::default() };
     let tp = std::time::Instant::now();
     let (logits, taps) = m.prefill(&mut seq, &prompt, if df.is_some() { 2048 } else { 0 });
     if let (Some(d), Some(st), Some(tp)) = (&df, &df_st, taps) {

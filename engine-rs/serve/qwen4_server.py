@@ -20,9 +20,6 @@ from tokenizers import Tokenizer
 import openai_server as o
 from qwen_server import QwenToolCalls
 
-o.EOS[:] = [248046, 248044]  # <|im_end|>, <|endoftext|>
-o.VERSION = "spark-engine qwen4 (openai-compatible front end)"
-
 
 class _GenerationExt(Extension):
     """Accept HuggingFace's {% generation %}...{% endgeneration %} chat-template block."""
@@ -180,9 +177,10 @@ class Qwen4App(o.App):
         return ids, reasoning, [], ids
 
 
-o.App = Qwen4App
-
-if __name__ == "__main__":
+if __name__ == "__main__":      # patch openai_server only when run, importing this module has no side effects
+    o.EOS[:] = [248046, 248044]  # <|im_end|>, <|endoftext|>
+    o.VERSION = "spark-engine qwen4 (openai-compatible front end)"
+    o.App = Qwen4App
     defaults = {
         "--socket": "/tmp/spark-qwen4.sock",
         "--model-name": "qwen4-35b-a3b",

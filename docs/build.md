@@ -15,6 +15,10 @@ GPU (GitHub Actions builds on a GPU-less arm64 runner), but running does.
 | System libraries | `libibverbs-dev` | RDMA all-reduce |
 | Tools | `git`, `curl`, `patch`, `ninja` (pip) | |
 
+The Qwen4 kernels (`shim/qwen4_*.cu`) were built and tested only with CUDA 13.4 (on an RTX Spark N1X). They use the
+`cvt` forms `.e2m1x2` / `.e4m3x2` to `f16x2` and the block-scaled `mma` `.kind::mxf4nvf4` of `sm_121a`, which PTX
+ISA 9.0 (CUDA 13.0) has, so a CUDA 13.0 build should work; it has not been run.
+
 ## Steps
 
 ```bash

@@ -29,8 +29,16 @@ pub const QSA_SPLITS: i64 = (QSA_SEL_MAX + 127) / 128;
 pub const MOE_E: i64 = 256;
 pub const MOE_TOPK: i64 = 8;
 pub const MOE_I: i64 = 512;
+/// Special tokens of the Qwen4 tokenizer: `<|endoftext|>`, `<|im_start|>`, `<|im_end|>` (EOS and IM_END end a reply).
 pub const EOS: i64 = 248044;
+pub const IM_START: i64 = 248045;
 pub const IM_END: i64 = 248046;
+/// `<|im_start|>user\nHello` (Hello = 9419): the short prompt of the warm-up passes before graph capture.
+pub const WARM_PROMPT: [i64; 4] = [IM_START, 846, 198, 9419];
+/// PLE n-gram heads per token and the width of one FP8 table row in bytes: a token's packed PLE input is
+/// `[PLE_HEADS, PLE_W]` U8.
+pub const PLE_HEADS: i64 = 16;
+pub const PLE_W: i64 = 128;
 /// Rows up to which the FP32 decode path (quantized decode weights) runs; larger row counts use the BF16 weights.
 pub const DEC_ROWS: i64 = 16;
 /// Rows of one store's fused GDN pending-commit buffer (`GdnPend`): a speculative verify of up to this many rows
@@ -108,8 +116,8 @@ pub fn dense_mode() -> DenseMode {
 pub enum Prec { Nvfp4, Fp8, Bf16 }
 
 /// QWEN4_HC_FP4=1: hyper-connection mixes in NVFP4 (one RTN per-tensor scale) instead of per-row FP8 in mixed mode:
-/// KL vs. BF16 0.278 instead of 0.200, and no faster since the FP8 mixes use the fused hc_down_fp8_mid2 /
-/// hc_upmix_fp8 kernels (k = 3 spec round 20.2 vs. 19.9 ms).
+/// KL vs. BF16 0.278 instead of 0.200, and slightly slower than the fused FP8 hc_down_fp8_mid2 / hc_upmix_fp8 kernels
+/// (k = 3 spec round 20.2 vs. 19.9 ms at short context).
 fn hc_prec() -> Prec {
     if std::env::var("QWEN4_HC_FP4").as_deref() == Ok("1") { Prec::Nvfp4 } else { Prec::Fp8 }
 }
@@ -1133,7 +1141,7 @@ impl Model {
         let sub_sz = prefill_chunk();
         let tap_keep = tap_window.min(total);
         let tap_start_global = total - tap_keep;
-        let taps_out = (tap_keep > 0).then(|| emp(&[5, tap_keep as i64, D], Kind::Float));
+        let taps_out = (tap_keep > 0).then(|| emp(&[TAP_LAYERS.len() as i64, tap_keep as i64, D], Kind::Float));
 
         let mut last_logits: Option<Tensor> = None;
         let mut off = 0usize;
@@ -1150,7 +1158,7 @@ impl Model {
                 base, chunk_n,
             );
             let ple_host = self.ple.pack_rows(&ple_rows);
-            let ple_dev = Tensor::from_slice(&ple_host).view([chunk_n as i64 * 16, 128]).to_device(dev);
+            let ple_dev = Tensor::from_slice(&ple_host).view([chunk_n as i64 * PLE_HEADS, PLE_W]).to_device(dev);
             pm(0, &mut pf, &mut t);
 
             let ids_dev = Tensor::from_slice(chunk_ids).to_device(dev);
@@ -1173,7 +1181,7 @@ impl Model {
                         while a < chunk_n as i64 {
                             let m = sub_sz.min(chunk_n as i64 - a);
                             let xs_f32 = x.narrow(0, a, m).to_kind(Kind::Float);
-                            let nrm = self.ple.apply(&xs_f32, &ple_dev.narrow(0, a * 16, m * 16), &[(0, m)], &[&seq.ple_win]);
+                            let nrm = self.ple.apply(&xs_f32, &ple_dev.narrow(0, a * PLE_HEADS, m * PLE_HEADS), &[(0, m)], &[&seq.ple_win]);
                             ffi::ple_commit(&seq.ple_win, &nrm, m, None);
                             x.narrow(0, a, m).copy_(&xs_f32);
                             a += m;
@@ -1183,7 +1191,7 @@ impl Model {
                         let mut a = 0i64;
                         while a < chunk_n as i64 {
                             let m = sub_sz.min(chunk_n as i64 - a);
-                            let nrm = self.ple.apply(&x.narrow(0, a, m), &ple_dev.narrow(0, a * 16, m * 16), &[(0, m)], &[&seq.ple_win]);
+                            let nrm = self.ple.apply(&x.narrow(0, a, m), &ple_dev.narrow(0, a * PLE_HEADS, m * PLE_HEADS), &[(0, m)], &[&seq.ple_win]);
                             ffi::ple_commit(&seq.ple_win, &nrm, m, None);
                             a += m;
                         }

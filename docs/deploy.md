@@ -7,10 +7,10 @@ nodes has its own recipe, [ds41.md](ds41.md), which builds on sections 1, 3 and 
 
 | | GLM-5.3-Flash | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
 | --- | --- | --- | --- |
-| Machines | 2× DGX Spark (GB10), each 128 GB unified memory; or 3× (TP3) | 1× DGX Spark | 1× DGX Spark |
+| Machines | 2× DGX Spark (GB10), each 128 GB unified memory; or 3× (TP3) | 1× DGX Spark | 1× GB10-class machine (DGX Spark or RTX Spark N1X) |
 | Interconnect | the two ConnectX-7 QSFP ports cabled directly between the Sparks (2 × 200 Gb/s RoCE) | — | — |
 | Disk | ~170 GB per node (checkpoint 164 GB + drafter 2.2 GB), same path on both nodes | ~101 GB (includes a 39 GB n-gram embedding table read from NVMe at run time) | ~45 GB (checkpoint 44 GB, including the FP8 n-gram embedding table read from NVMe at run time, + drafter 0.75 GB) |
-| Software | DGX OS 7 / Ubuntu 24.04 aarch64, NVIDIA driver with CUDA 13 support, Python 3.12 | same | same |
+| Software | DGX OS 7 / Ubuntu 24.04 aarch64, NVIDIA driver with CUDA 13 support, Python 3.12 | same | same; tested only on an RTX Spark N1X under Linux (driver 620.73.04, CUDA 13.4), not on DGX OS |
 
 Both models use most of the 128 GB: run one model at a time per machine, and nothing else on the GPU. The engine sizes its
 KV cache from free memory at start-up; keep at least 8 GB `MemAvailable` while serving (GB10 memory is shared with the
@@ -89,7 +89,7 @@ PATH=/opt/spark-engine/.venv/bin:$PATH /opt/spark-engine/scripts/download-models
 ```
 
 The script pins the revisions the engine was tested with. GLM's DFlash2 drafter is licensed CC BY-NC-ND 4.0
-(non-commercial use only); for the Qwen4 drafter see its model card.
+(non-commercial use only). The Qwen4 drafter's repository states no license (see [THIRD_PARTY.md](../THIRD_PARTY.md)).
 
 ## 5. Settings
 
