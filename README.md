@@ -60,16 +60,17 @@ load and prefilled in BF16, DFlash2 drafts (k = 3) verified in one CUDA graph pe
 / top_p sampling. One sequence at a time, 262,144-token KV budget by default, text only. Details:
 [docs/features.md](docs/features.md#qwen4-35b-a3b-one-node), [docs/qwen4-switches.md](docs/qwen4-switches.md).
 
-Measured on 2026-12-05 on an NVIDIA RTX Spark N1X (GB10-class, sm_121; not a DGX Spark), default settings, one
-stream ([docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b-1-rtx-spark-n1x-gb10-class)):
+Measured on 2026-12-06 on an NVIDIA RTX Spark N1X (GB10-class, sm_121) under Linux, not on a DGX Spark, default
+settings, one stream ([docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b-1-rtx-spark-n1x-gb10-class)). Decode at
+temperature 1 depends on how many drafts are accepted, so it varies with the text:
 
 | Qwen4-35B-A3B | |
 | --- | --- |
-| **Decode — prose / structured, greedy, thinking off** | 127.4 / 173.5 tok/s |
-| **Decode — prose / structured, T 1, thinking on** | 98.9 / 182.7 tok/s |
-| **Prefill** | ~4,500 tok/s (13K prompts), ~4,350 tok/s (77K), ~4,100 tok/s (131K) |
+| **Decode — prose / structured, greedy, thinking off** | 126.2 / 188.1 tok/s |
+| **Decode — prose / structured, T 1, thinking on** | 103.8 / 188.0 tok/s |
+| **Prefill** | ~4,400 tok/s (13K prompts), ~4,200 tok/s (77K), ~3,850 tok/s (131K) |
 | **TTFT** (short prompt) | ~80 ms |
-| **Startup** (load → serving) | ~21 s |
+| **Startup** (load → serving) | ~23 s |
 
 ### DeepSeek-V4.1-Flash on v0.3.16 (2026-11-28)
 

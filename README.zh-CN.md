@@ -50,16 +50,17 @@ DeepSeek 预填 2026-10-30，Qwen 预填 2026-10-29，启动 2026-10-28。更多
 只处理文本。详见 [docs/features.zh-CN.md](docs/features.zh-CN.md#qwen4-35b-a3b单节点)、
 [docs/qwen4-switches.zh-CN.md](docs/qwen4-switches.zh-CN.md)。
 
-2026-12-05 在 NVIDIA RTX Spark N1X（GB10 级，sm_121；不是 DGX Spark）上用默认设置、单路测得
-（[docs/benchmarks.zh-CN.md](docs/benchmarks.zh-CN.md#qwen4-35b-a3b1-rtx-spark-n1xgb10-级)）：
+2026-12-06 在 Linux 下的 NVIDIA RTX Spark N1X（GB10 级，sm_121）上用默认设置、单路测得，不是 DGX Spark
+（[docs/benchmarks.zh-CN.md](docs/benchmarks.zh-CN.md#qwen4-35b-a3b1-rtx-spark-n1xgb10-级)）。温度 1 下的解码速度取决于草稿被接受的多少，
+会随生成的文本变化：
 
 | Qwen4-35B-A3B | |
 | --- | --- |
-| **解码 — prose / structured，贪心、关思考** | 127.4 / 173.5 tok/s |
-| **解码 — prose / structured，T 1、开思考** | 98.9 / 182.7 tok/s |
-| **prefill** | ~4,500 tok/s（13K 提示）、~4,350 tok/s（77K）、~4,100 tok/s（131K） |
+| **解码 — prose / structured，贪心、关思考** | 126.2 / 188.1 tok/s |
+| **解码 — prose / structured，T 1、开思考** | 103.8 / 188.0 tok/s |
+| **prefill** | ~4,400 tok/s（13K 提示）、~4,200 tok/s（77K）、~3,850 tok/s（131K） |
 | **TTFT**（短提示） | ~80 ms |
-| **启动**（加载→可服务） | ~21 s |
+| **启动**（加载→可服务） | ~23 s |
 
 ### DeepSeek-V4.1-Flash：v0.3.16（2026-11-28）
 

@@ -86,37 +86,39 @@ TTFT 随流数增加而增长，因为新请求是在正在运行的请求的 de
 
 ### Qwen4-35B-A3B，1× RTX Spark N1X（GB10 级）
 
-2026-12-05 在 NVIDIA RTX Spark N1X（GB10 级 Blackwell，sm_121，128 GB 统一内存；驱动 620.73.04，CUDA 13.4）上测得，
-不是 DGX Spark；默认设置（`QWEN4_DENSE_MODE=mixed`，DFlash2 k = 3，KV 262,144 token，一个 store）。解码用
+2026-12-06 在提交 `ba3797f` 上测得，机器是 NVIDIA RTX Spark N1X（GB10 级 Blackwell，sm_121，128 GB 统一内存；Linux，
+驱动 620.73.04，CUDA 13.4），不是 DGX Spark；默认设置（`QWEN4_DENSE_MODE=mixed`，DFlash2 k = 3，KV 262,144 token，
+一个 store）。负载下 GPU 频率中位数 2,034 MHz，温度最高 82 °C。解码用
 [上面的方法](#解码测速方法deepseek-与-qwen2026-10-29v038)，5 次取中位数；T 1 两列请求里 top-p 为 1，top-k 用服务端默认的 20。
 引擎同一时间只跑一个序列（并发请求排队），所以只列单路。
 
 | 流数 | prose，贪心、关思考 | structured，贪心、关思考 | prose，T 1、开思考 | structured，T 1、开思考 |
 | --- | --- | --- | --- | --- |
-| 1 | 127.4 tok/s（TTFT 79 ms） | 173.5 tok/s（TTFT 75 ms） | 98.9 tok/s（TTFT 76 ms） | 182.7 tok/s（TTFT 77 ms） |
+| 1 | 126.2 tok/s（TTFT 80 ms） | 188.1 tok/s（TTFT 75 ms） | 103.8 tok/s（TTFT 78 ms） | 188.0 tok/s（TTFT 76 ms） |
 
 | 提示词 | Prefill 时间 | Prefill 速度 |
 | --- | --- | --- |
-| 13,460 token | 3.00 s | 4,489 tok/s |
-| 13,467 token | 2.99 s | 4,509 tok/s |
-| 77,215 token | 17.75 s | 4,349 tok/s |
-| 77,285 token | 17.73 s | 4,358 tok/s |
+| 13,460 token | 3.07 s | 4,387 tok/s |
+| 13,467 token | 3.06 s | 4,396 tok/s |
+| 77,215 token | 18.24 s | 4,233 tok/s |
+| 77,285 token | 18.32 s | 4,219 tok/s |
 
-长上下文（每个深度一个请求：给定长度的文档加一句总结要求，T 1，top-p 0.95，top-k 20，开思考，输出 256 token）：
+长上下文（给定长度的文档，前面加一个唯一的随机串，后面加一句总结要求；T 1，top-p 0.95，top-k 20，开思考，输出 256 token；
+每个深度 3 个请求取中位数）。T 1 下的解码速度取决于采样出的文本有多少草稿被接受，同一深度的单个请求与中位数最多相差约 15%。
 
 | 提示词 | Prefill 速度 | TTFT | 解码 |
 | --- | --- | --- | --- |
-| 1,782 token | 4,099 tok/s | 0.44 s | 93.5 tok/s |
-| 16,144 token | 4,674 tok/s | 3.45 s | 85.0 tok/s |
-| 66,250 token | 4,390 tok/s | 15.09 s | 99.3 tok/s |
-| 131,641 token | 4,095 tok/s | 32.15 s | 69.9 tok/s |
+| 1,783 token | 4,155 tok/s | 0.43 s | 97.0 tok/s |
+| 16,145 token | 4,454 tok/s | 3.62 s | 85.2 tok/s |
+| 66,246 token | 4,242 tok/s | 15.62 s | 86.8 tok/s |
+| 131,639 token | 3,851 tok/s | 34.19 s | 78.8 tok/s |
 
-启动（加载到可服务，模型文件已在页缓存中）：引擎 19 s，加上前端 21 s。
+启动（加载到可服务，模型文件已在页缓存中）：引擎 19 s，加上前端 23 s。
 
 ### 复现
 
 ```bash
-engine-rs/serve/start.sh qwen                # 或 ds41 / glm
+engine-rs/serve/start.sh qwen                # 或 ds41 / glm / qwen4
 for k in prose structured; do
   SPARK_URL=http://127.0.0.1:8888 bench/decode_bench.py $k 5 400                              # 贪心、关思考
   SPARK_URL=http://127.0.0.1:8888 bench/decode_bench.py $k 5 400 --temperature 1 --thinking   # T 1、开思考

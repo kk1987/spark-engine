@@ -96,7 +96,7 @@ engine-rs/serve/start.sh glm      # on node A; about a minute (loading 82 GB per
 engine-rs/serve/start.sh glm3     # GLM over three nodes
 engine-rs/serve/start.sh ds41     # DeepSeek-V4.1-Flash over three nodes (ds41.md)
 engine-rs/serve/start.sh qwen     # one node; about 50 s
-engine-rs/serve/start.sh qwen4    # one node; about 20 s
+engine-rs/serve/start.sh qwen4    # one node; about 25 s
 engine-rs/serve/start.sh status   # glm | ds41 | qwen | qwen4 | none
 engine-rs/serve/start.sh stop
 ```
