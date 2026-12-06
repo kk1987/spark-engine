@@ -31,20 +31,21 @@ __device__ __forceinline__ float halfwarp_sum(float v)
     return v;
 }
 
-// Native sm_121a 1-cycle hardware E2M1x2 -> BF16x2 -> float2 decode
+// Two E2M1 codes (low byte of b) -> float2 in one cvt. The f16x2 form assembles at PTX ISA 9.0 (CUDA 13.0, the CI
+// toolkit; the bf16x2 form needs ISA 9.2), and every E2M1 value is exact in FP16, so the floats are the same.
 __device__ __forceinline__ float2 e2m1x2_f2(uint32_t b)
 {
     uint32_t r;
-    asm("{ .reg .b8 a; cvt.u8.u32 a, %1; cvt.rn.bf16x2.e2m1x2 %0, a; }" : "=r"(r) : "r"(b));
-    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r));
+    asm("{ .reg .b8 b8; cvt.u8.u32 b8, %1; cvt.rn.f16x2.e2m1x2 %0, b8; }" : "=r"(r) : "r"(b));
+    return __half22float2(*reinterpret_cast<const __half2*>(&r));
 }
 
-// Native sm_121a 1-cycle hardware E4M3x2 -> BF16x2 -> float2 decode
-__device__ __forceinline__ float2 e4m3x2_f2(uint32_t b16)
+// Two E4M3 bytes (low 16 bits of b) -> float2 in one cvt; every finite E4M3 value (|x| <= 448, down to 2^-9) is exact in FP16.
+__device__ __forceinline__ float2 e4m3x2_f2(uint32_t b)
 {
     uint32_t r;
-    asm("{ .reg .b16 a; cvt.u16.u32 a, %1; cvt.rn.bf16x2.e4m3x2 %0, a; }" : "=r"(r) : "r"(b16));
-    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r));
+    asm("{ .reg .b16 b16; cvt.u16.u32 b16, %1; cvt.rn.f16x2.e4m3x2 %0, b16; }" : "=r"(r) : "r"(b));
+    return __half22float2(*reinterpret_cast<const __half2*>(&r));
 }
 
 __device__ __forceinline__ float e4m3_f(uint8_t b)
@@ -54,30 +55,24 @@ __device__ __forceinline__ float e4m3_f(uint8_t b)
     return (float) f;
 }
 
+// E2M1 nibble of v (round to nearest on the grid 0, .5, 1, 1.5, 2, 3, 4, 6, ties to the even code);
+// values that round to 0 keep a clear sign bit, so load-time codes of negative near-zero weights are 0x0, not 0x8.
 __device__ __forceinline__ uint32_t quant_e2m1(float v)
 {
     const float a = fabsf(v);
-    uint32_t c;
-    if (a <= 0.25f) c = 0;
-    else if (a < 0.75f) c = 1;
-    else if (a <= 1.25f) c = 2;
-    else if (a < 1.75f) c = 3;
-    else if (a <= 2.5f) c = 4;
-    else if (a < 3.5f) c = 5;
-    else if (a <= 5.0f) c = 6;
-    else c = 7;
-    return (v < 0.0f && c != 0) ? (c | 8u) : c;
+    const uint32_t mag = a <= 0.25f ? 0u : a < 0.75f ? 1u : a <= 1.25f ? 2u : a < 1.75f ? 3u
+                       : a <= 2.5f ? 4u : a < 3.5f ? 5u : a <= 5.f ? 6u : 7u;
+    return mag | (v < 0.f && mag ? 8u : 0u);
 }
 
-__device__ __forceinline__ void mma_fp4(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb)
+// D += A * B on the block-scaled FP4 tensor core: m16n8k64, E2M1 x E2M1, one UE4M3 scale per 16 K (scale_vec::4X).
+__device__ __forceinline__ void mma_fp4(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb)
 {
-    const uint16_t z = 0;
-    asm volatile(
-        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {%11, %12}, %13, {%14, %15};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
-          "r"(sa), "h"(z), "h"(z), "r"(sb), "h"(z), "h"(z));
+    asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{%11,%12},%13,{%14,%15};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+                   "r"(sfa), "h"((uint16_t) 0), "h"((uint16_t) 0), "r"(sfb), "h"((uint16_t) 0), "h"((uint16_t) 0));
 }
 
 // ---- Load-time quantizers ----
@@ -819,6 +814,7 @@ __global__ __launch_bounds__(256) void moe_route_kernel(const InT* __restrict__ 
             int oi = __shfl_xor_sync(0xffffffffu, li, m);
             if (om > lm || (om == lm && oi < li)) { lm = om; li = oi; }
         }
+        li = min(li, E_MAX - 1);   // a NaN / inf logit makes every v NaN and no lane picks; keep the id in range
         best_id[k] = li;
         best_w[k] = lm;
         wsum += lm;
@@ -1152,11 +1148,13 @@ __global__ __launch_bounds__(256) void moe_up_tc_kernel(
 
 // Prefill MoE down on native sm_121a mxf4nvf4.block_scale.scale_vec::4X.m16n8k64!
 // GR = 64 rows per item; 256 threads = 4 M-warps x 2 N-warps covering 64 rows x 64 cols (4 n8 tiles per warp).
-// Directly atomicAdds into out [R, H] FP32 (eliminates 1.07 GB pout + moe_combine completely!). Grid (H/64 = 32, Gmax).
+// Writes each pair's row to pout [P, H] BF16 (sorted pair order) and moe_combine_kernel adds a token's 8 rows in slot
+// order, like decode: float atomics into out made the sum order (and greedy prefill) depend on block scheduling. BF16
+// rows (far below the NVFP4 error of h) cost no prefill speed vs. the atomics; FP32 rows cost 3%. Grid (H/64 = 32, Gmax).
 __global__ __launch_bounds__(256) void moe_down_tc_kernel(
     const uint8_t* __restrict__ hc, const uint8_t* __restrict__ hs, const float* __restrict__ hrs,
     const uint8_t* __restrict__ w2, const uint8_t* __restrict__ s2, const float* __restrict__ g2,
-    const int* __restrict__ G, const Item* __restrict__ items, const int* __restrict__ prow, float* __restrict__ out)
+    const int* __restrict__ G, const Item* __restrict__ items, __nv_bfloat16* __restrict__ pout)
 {
     if ((int) blockIdx.y >= *G) return;
     __shared__ uint32_t sw2[64][8];
@@ -1214,31 +1212,23 @@ __global__ __launch_bounds__(256) void moe_down_tc_kernel(
     const float sc2 = g2[it.e];
     if (v0)
     {
-        const int tok0 = prow[r0] / TOPK;
         const float s0 = hrs[r0] * sc2;
-        float* dst = out + (int64_t) tok0 * H + c0_col + 2 * t;
+        __nv_bfloat16* dst = pout + (int64_t) r0 * H + c0_col + 2 * t;
         #pragma unroll
-        for (int j = 0; j < 4; ++j)
-        {
-            atomicAdd(dst + j * 8,     acc[j][0] * s0);
-            atomicAdd(dst + j * 8 + 1, acc[j][1] * s0);
-        }
+        for (int j = 0; j < 4; ++j) *reinterpret_cast<__nv_bfloat162*>(dst + j * 8) = __floats2bfloat162_rn(acc[j][0] * s0, acc[j][1] * s0);
     }
     if (v1)
     {
-        const int tok1 = prow[r1] / TOPK;
         const float s1v = hrs[r1] * sc2;
-        float* dst = out + (int64_t) tok1 * H + c0_col + 2 * t;
+        __nv_bfloat16* dst = pout + (int64_t) r1 * H + c0_col + 2 * t;
         #pragma unroll
-        for (int j = 0; j < 4; ++j)
-        {
-            atomicAdd(dst + j * 8,     acc[j][2] * s1v);
-            atomicAdd(dst + j * 8 + 1, acc[j][3] * s1v);
-        }
+        for (int j = 0; j < 4; ++j) *reinterpret_cast<__nv_bfloat162*>(dst + j * 8) = __floats2bfloat162_rn(acc[j][2] * s1v, acc[j][3] * s1v);
     }
 }
 
-__global__ void moe_combine_kernel(const float* __restrict__ pout, const int* __restrict__ pairmap,
+// out[r] = add[r] + the token's 8 expert rows of pout in router slot order (fixed sum order; add may alias out).
+template <typename PT>
+__global__ void moe_combine_kernel(const PT* __restrict__ pout, const int* __restrict__ pairmap,
                                    const float* add, float* out, int R)
 {
     int r = blockIdx.x, c = blockIdx.y * 256 + threadIdx.x;
@@ -1246,7 +1236,7 @@ __global__ void moe_combine_kernel(const float* __restrict__ pout, const int* __
     float s = add ? add[(int64_t) r * H + c] : 0.f;
     const int* pm = pairmap + (int64_t) r * TOPK;
     #pragma unroll
-    for (int k = 0; k < TOPK; ++k) s += pout[(int64_t) pm[k] * H + c];
+    for (int k = 0; k < TOPK; ++k) s += to_f32(pout[(int64_t) pm[k] * H + c]);
     out[(int64_t) r * H + c] = s;
 }
 
@@ -1477,6 +1467,8 @@ size_t qwen4_moe_ws_bytes(int R)
     sz += align256(sizeof(int));                              // G
     sz += align256((size_t) gmax * sizeof(q4fp4::Item));      // items
     sz += align256((size_t) P * sizeof(int));                 // prow
+    sz += align256((size_t) P * sizeof(int));                 // pairmap
+    sz += align256((size_t) P * q4fp4::H * (use_tc ? 2 : 4)); // pout [P, 2048] (BF16 TC / F32 decode)
     if (use_tc)
     {
         sz += align256((size_t) P * q4fp4::I_MOE * sizeof(__nv_bfloat16)); // h BF16 [P, 512]
@@ -1487,14 +1479,39 @@ size_t qwen4_moe_ws_bytes(int R)
         sz += align256((size_t) P * (q4fp4::I_MOE / 16));     // hs
         sz += align256((size_t) P * sizeof(float));           // hrs
     }
-    else
-    {
-        sz += align256((size_t) P * sizeof(int));             // pairmap
-        sz += align256((size_t) P * q4fp4::I_MOE * sizeof(float)); // h F32 [P, 512]
-        sz += align256((size_t) P * q4fp4::H * sizeof(float));     // pout F32 [P, 2048]
-    }
+    else sz += align256((size_t) P * q4fp4::I_MOE * sizeof(float)); // h F32 [P, 512]
     return sz + 256;
 }
+
+}  // extern "C"
+
+// Prefill (TC) MoE body shared by the FP32 and BF16 entry points; ws laid out as in qwen4_moe_ws_bytes after pout.
+template <typename InT>
+static void moe_experts_tc(const InT* x, int R, const int64_t* idx, const float* rw,
+                           const void* w1, const void* s1, const void* g1, const void* w3, const void* s3, const void* g3,
+                           const void* w2, const void* s2, const void* g2, const float* add, float* out,
+                           int* G, q4fp4::Item* items, int* prow, int* pairmap, __nv_bfloat16* pout, uint8_t* p, cudaStream_t st)
+{
+    const int P = R * q4fp4::TOPK, gmax = P / 64 + q4fp4::E_MAX;
+    __nv_bfloat16* h = (__nv_bfloat16*) p; p += align256((size_t) P * q4fp4::I_MOE * sizeof(__nv_bfloat16));
+    uint8_t* xc = p; p += align256((size_t) R * (q4fp4::H / 2));
+    uint8_t* xs = p; p += align256((size_t) R * (q4fp4::H / 16));
+    float* xrs = (float*) p; p += align256((size_t) R * sizeof(float));
+    uint8_t* hc = p; p += align256((size_t) P * (q4fp4::I_MOE / 2));
+    uint8_t* hs = p; p += align256((size_t) P * (q4fp4::I_MOE / 16));
+    float* hrs = (float*) p;
+    q4fp4::moe_group_kernel<<<1, 256, 0, st>>>(idx, P, 64, G, items, pairmap, prow);
+    q4fp4::act_quant_nvfp4_k2048_kernel<InT><<<R, 128, 0, st>>>(x, R, xc, xs, xrs);
+    q4fp4::moe_up_tc_kernel<<<dim3(q4fp4::I_MOE / 32, gmax), 256, 0, st>>>(
+        xc, xs, xrs, (const uint8_t*) w1, (const uint8_t*) s1, (const float*) g1,
+        (const uint8_t*) w3, (const uint8_t*) s3, (const float*) g3, rw, G, items, prow, h);
+    q4fp4::act_quant_nvfp4_k512_kernel<__nv_bfloat16><<<(P + 7) / 8, 256, 0, st>>>(h, P, hc, hs, hrs);
+    q4fp4::moe_down_tc_kernel<<<dim3(q4fp4::H / 64, gmax), 256, 0, st>>>(
+        hc, hs, hrs, (const uint8_t*) w2, (const uint8_t*) s2, (const float*) g2, G, items, pout);
+    q4fp4::moe_combine_kernel<<<dim3(R, q4fp4::H / 256), 256, 0, st>>>((const __nv_bfloat16*) pout, pairmap, add, out, R);
+}
+
+extern "C" {
 
 int qwen4_moe_experts_nvfp4(const void* x, int R, const void* idx, const void* rw,
                             const void* w1, const void* s1, const void* g1,
@@ -1504,48 +1521,28 @@ int qwen4_moe_experts_nvfp4(const void* x, int R, const void* idx, const void* r
 {
     const int P = R * q4fp4::TOPK;
     const bool use_tc = qwen4_moe_use_tc(R) != 0;
-    const int GR = use_tc ? 64 : 16;
-    const int gmax = use_tc ? (P / 64 + q4fp4::E_MAX) : (R <= 64 ? P : (P / GR + q4fp4::E_MAX));
+    const int gmax = use_tc ? (P / 64 + q4fp4::E_MAX) : (R <= 64 ? P : (P / 16 + q4fp4::E_MAX));
     uint8_t* p = (uint8_t*) ws;
     int* G = (int*) p; p += align256(sizeof(int));
     q4fp4::Item* items = (q4fp4::Item*) p; p += align256((size_t) (use_tc ? (P / 64 + q4fp4::E_MAX) : (P + q4fp4::E_MAX)) * sizeof(q4fp4::Item));
     int* prow = (int*) p; p += align256((size_t) P * sizeof(int));
-
-    if (!use_tc)
+    int* pairmap = (int*) p; p += align256((size_t) P * sizeof(int));
+    void* pout = p; p += align256((size_t) P * q4fp4::H * (use_tc ? 2 : 4));
+    if (use_tc)
     {
-        int* pairmap = (int*) p; p += align256((size_t) P * sizeof(int));
-        float* h = (float*) p; p += align256((size_t) P * q4fp4::I_MOE * sizeof(float));
-        float* pout = (float*) p;
-        q4fp4::moe_group_kernel<<<1, 256, 0, st>>>((const int64_t*) idx, P, GR, G, items, pairmap, prow);
-        q4fp4::moe_up_decode_kernel<<<dim3(q4fp4::I_MOE / 4, gmax), 128, 0, st>>>(
-            (const float*) x, (const uint8_t*) w1, (const uint8_t*) s1, (const float*) g1,
-            (const uint8_t*) w3, (const uint8_t*) s3, (const float*) g3,
-            (const float*) rw, G, items, prow, h);
-        q4fp4::moe_down_decode_kernel<<<dim3(q4fp4::H / 8, gmax), 128, 0, st>>>(
-            h, (const uint8_t*) w2, (const uint8_t*) s2, (const float*) g2, G, items, pout);
-        q4fp4::moe_combine_kernel<<<dim3(R, q4fp4::H / 256), 256, 0, st>>>(pout, pairmap, (const float*) add, (float*) out, R);
+        moe_experts_tc((const float*) x, R, (const int64_t*) idx, (const float*) rw, w1, s1, g1, w3, s3, g3, w2, s2, g2,
+                       (const float*) add, (float*) out, G, items, prow, pairmap, (__nv_bfloat16*) pout, p, st);
+        return (int) cudaGetLastError();
     }
-    else
-    {
-        __nv_bfloat16* h = (__nv_bfloat16*) p; p += align256((size_t) P * q4fp4::I_MOE * sizeof(__nv_bfloat16));
-        uint8_t* xc = p; p += align256((size_t) R * (q4fp4::H / 2));
-        uint8_t* xs = p; p += align256((size_t) R * (q4fp4::H / 16));
-        float* xrs = (float*) p; p += align256((size_t) R * sizeof(float));
-        uint8_t* hc = p; p += align256((size_t) P * (q4fp4::I_MOE / 2));
-        uint8_t* hs = p; p += align256((size_t) P * (q4fp4::I_MOE / 16));
-        float* hrs = (float*) p;
-        if (!add) cudaMemsetAsync(out, 0, (size_t) R * q4fp4::H * sizeof(float), st);
-        else if (add != out) cudaMemcpyAsync(out, add, (size_t) R * q4fp4::H * sizeof(float), cudaMemcpyDeviceToDevice, st);
-        q4fp4::moe_group_kernel<<<1, 256, 0, st>>>((const int64_t*) idx, P, GR, G, items, nullptr, prow);
-        q4fp4::act_quant_nvfp4_k2048_kernel<float><<<R, 128, 0, st>>>((const float*) x, R, xc, xs, xrs);
-        q4fp4::moe_up_tc_kernel<<<dim3(q4fp4::I_MOE / 32, gmax), 256, 0, st>>>(
-            xc, xs, xrs, (const uint8_t*) w1, (const uint8_t*) s1, (const float*) g1,
-            (const uint8_t*) w3, (const uint8_t*) s3, (const float*) g3,
-            (const float*) rw, G, items, prow, h);
-        q4fp4::act_quant_nvfp4_k512_kernel<__nv_bfloat16><<<(P + 7) / 8, 256, 0, st>>>(h, P, hc, hs, hrs);
-        q4fp4::moe_down_tc_kernel<<<dim3(q4fp4::H / 64, gmax), 256, 0, st>>>(
-            hc, hs, hrs, (const uint8_t*) w2, (const uint8_t*) s2, (const float*) g2, G, items, prow, (float*) out);
-    }
+    float* h = (float*) p;
+    q4fp4::moe_group_kernel<<<1, 256, 0, st>>>((const int64_t*) idx, P, 16, G, items, pairmap, prow);
+    q4fp4::moe_up_decode_kernel<<<dim3(q4fp4::I_MOE / 4, gmax), 128, 0, st>>>(
+        (const float*) x, (const uint8_t*) w1, (const uint8_t*) s1, (const float*) g1,
+        (const uint8_t*) w3, (const uint8_t*) s3, (const float*) g3,
+        (const float*) rw, G, items, prow, h);
+    q4fp4::moe_down_decode_kernel<<<dim3(q4fp4::H / 8, gmax), 128, 0, st>>>(
+        h, (const uint8_t*) w2, (const uint8_t*) s2, (const float*) g2, G, items, (float*) pout);
+    q4fp4::moe_combine_kernel<<<dim3(R, q4fp4::H / 256), 256, 0, st>>>((const float*) pout, pairmap, (const float*) add, (float*) out, R);
     return (int) cudaGetLastError();
 }
 
@@ -1557,30 +1554,14 @@ int qwen4_moe_experts_nvfp4_bf16(const void* x_bf16, int R, const void* idx, con
 {
     if (!qwen4_moe_use_tc(R)) return -1;
     const int P = R * q4fp4::TOPK;
-    const int GR = 64;
-    const int gmax = P / 64 + q4fp4::E_MAX;
     uint8_t* p = (uint8_t*) ws;
     int* G = (int*) p; p += align256(sizeof(int));
-    q4fp4::Item* items = (q4fp4::Item*) p; p += align256((size_t) gmax * sizeof(q4fp4::Item));
+    q4fp4::Item* items = (q4fp4::Item*) p; p += align256((size_t) (P / 64 + q4fp4::E_MAX) * sizeof(q4fp4::Item));
     int* prow = (int*) p; p += align256((size_t) P * sizeof(int));
-    __nv_bfloat16* h = (__nv_bfloat16*) p; p += align256((size_t) P * q4fp4::I_MOE * sizeof(__nv_bfloat16));
-    uint8_t* xc = p; p += align256((size_t) R * (q4fp4::H / 2));
-    uint8_t* xs = p; p += align256((size_t) R * (q4fp4::H / 16));
-    float* xrs = (float*) p; p += align256((size_t) R * sizeof(float));
-    uint8_t* hc = p; p += align256((size_t) P * (q4fp4::I_MOE / 2));
-    uint8_t* hs = p; p += align256((size_t) P * (q4fp4::I_MOE / 16));
-    float* hrs = (float*) p;
-    if (!add) cudaMemsetAsync(out, 0, (size_t) R * q4fp4::H * sizeof(float), st);
-    else if (add != out) cudaMemcpyAsync(out, add, (size_t) R * q4fp4::H * sizeof(float), cudaMemcpyDeviceToDevice, st);
-    q4fp4::moe_group_kernel<<<1, 256, 0, st>>>((const int64_t*) idx, P, GR, G, items, nullptr, prow);
-    q4fp4::act_quant_nvfp4_k2048_kernel<__nv_bfloat16><<<R, 128, 0, st>>>((const __nv_bfloat16*) x_bf16, R, xc, xs, xrs);
-    q4fp4::moe_up_tc_kernel<<<dim3(q4fp4::I_MOE / 32, gmax), 256, 0, st>>>(
-        xc, xs, xrs, (const uint8_t*) w1, (const uint8_t*) s1, (const float*) g1,
-        (const uint8_t*) w3, (const uint8_t*) s3, (const float*) g3,
-        (const float*) rw, G, items, prow, h);
-    q4fp4::act_quant_nvfp4_k512_kernel<__nv_bfloat16><<<(P + 7) / 8, 256, 0, st>>>(h, P, hc, hs, hrs);
-    q4fp4::moe_down_tc_kernel<<<dim3(q4fp4::H / 64, gmax), 256, 0, st>>>(
-        hc, hs, hrs, (const uint8_t*) w2, (const uint8_t*) s2, (const float*) g2, G, items, prow, (float*) out);
+    int* pairmap = (int*) p; p += align256((size_t) P * sizeof(int));
+    __nv_bfloat16* pout = (__nv_bfloat16*) p; p += align256((size_t) P * q4fp4::H * sizeof(__nv_bfloat16));
+    moe_experts_tc((const __nv_bfloat16*) x_bf16, R, (const int64_t*) idx, (const float*) rw, w1, s1, g1, w3, s3, g3, w2, s2, g2,
+                   (const float*) add, (float*) out, G, items, prow, pairmap, pout, p, st);
     return (int) cudaGetLastError();
 }
 
