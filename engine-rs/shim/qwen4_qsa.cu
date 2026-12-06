@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cooperative_groups.h>
 #include <cstdint>
 #include <cfloat>
 #include <cstdlib>
@@ -630,22 +631,19 @@ __device__ __forceinline__ uint32_t okey(float f)
 
 // One block (1024 threads) per row: token list sel[r][0..cnt) = the top-512 visible pooled groups (radix select on the
 // order-preserving score keys, ties taken in index order; groups ascending, 4 tokens each), then the unpooled tail.
-// Rows with <= 512 visible groups take every token 0..pos.
-__global__ __launch_bounds__(1024) void select2_kernel(const float* __restrict__ scores, int R, const int* __restrict__ pos0p, int ld,
-                                                       int* __restrict__ sel, int* __restrict__ cnt, int sel_ld)
+// Rows with <= 512 visible groups take every token 0..pos. Run by all 1024 threads of a block.
+__device__ __forceinline__ void select2_row(const float* __restrict__ sc, int pos, int* __restrict__ out, int* __restrict__ cntr)
 {
     constexpr int K = 512;
     __shared__ uint32_t hist[256];
     __shared__ uint32_t prefix, need_s;
     __shared__ int weq[32], wtk[32];
-    int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    int pos = *pos0p + r, vis = (pos + 1) / 4;
-    const float* sc = scores + (int64_t) r * ld;
-    int* out = sel + (int64_t) r * sel_ld;
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int vis = (pos + 1) / 4;
     if (vis <= K)
     {
         for (int t = tid; t <= pos; t += 1024) out[t] = t;
-        if (tid == 0) cnt[r] = pos + 1;
+        if (tid == 0) *cntr = pos + 1;
         return;
     }
     uint32_t pre = 0, mask = 0, need = K;
@@ -707,7 +705,176 @@ __global__ __launch_bounds__(1024) void select2_kernel(const float* __restrict__
     }
     int n = base * 4;
     for (int t = 4 * vis + tid; t <= pos; t += 1024) out[n + t - 4 * vis] = t;
-    if (tid == 0) cnt[r] = n + (pos + 1 - 4 * vis);
+    if (tid == 0) *cntr = n + (pos + 1 - 4 * vis);
+}
+
+__global__ __launch_bounds__(1024) void select2_kernel(const float* __restrict__ scores, int R, const int* __restrict__ pos0p, int ld,
+                                                       int* __restrict__ sel, int* __restrict__ cnt, int sel_ld)
+{
+    const int r = blockIdx.x;
+    select2_row(scores + (int64_t) r * ld, *pos0p + r, sel + (int64_t) r * sel_ld, cnt + r);
+}
+
+// Decode / verify selection (R <= 8 rows): select2_kernel's result, bit for bit, from a cluster of SEL_CL blocks per row
+// instead of one block on one SM (at 128K context a row has 32K groups and the single block took ~100 us). Block `rank`
+// owns the contiguous groups [rank * nj * 1024, (rank + 1) * nj * 1024) and keeps their keys in registers; each radix pass
+// sums the SEL_CL block histograms over distributed shared memory and every block picks the same bin (integer counts, so
+// the order of the sums does not matter; a parallel suffix scan finds the bin the serial loop would). The compaction
+// offsets every block by the groups taken and ties seen in the lower blocks, so groups stay ascending and ties go to the
+// lower index exactly as before. Rows with more than SEL_CL * SEL_KPT * 1024 visible groups fall back to the one-block
+// path in rank 0.
+constexpr int SEL_CL = 8, SEL_KPT = 8;
+
+__global__ void __cluster_dims__(SEL_CL, 1, 1) __launch_bounds__(1024)
+select2_cl_kernel(const float* __restrict__ scores, int R, const int* __restrict__ pos0p, int ld,
+                  int* __restrict__ sel, int* __restrict__ cnt, int sel_ld)
+{
+    namespace cg = cooperative_groups;
+    constexpr int K = 512;
+    __shared__ uint32_t hist[4][256];
+    __shared__ uint32_t wsum[8];
+    __shared__ uint32_t prefix_s, need_s;
+    __shared__ int blk_gt, blk_eq, base_s, eqb_s;
+    __shared__ int weq[32], wtk[32];
+    cg::cluster_group cl = cg::this_cluster();
+    const int rank = (int) cl.block_rank();
+    const int r = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int pos = *pos0p + r, vis = (pos + 1) / 4;
+    const float* sc = scores + (int64_t) r * ld;
+    int* out = sel + (int64_t) r * sel_ld;
+    const int nj = (vis + SEL_CL * 1024 - 1) / (SEL_CL * 1024);   // 1024-group chunks per block
+    if (vis <= K || nj > SEL_KPT)   // the same for the whole cluster: no block reaches a cluster barrier
+    {
+        if (rank == 0) select2_row(sc, pos, out, cnt + r);
+        return;
+    }
+    const int g_lo = rank * nj * 1024;
+    uint32_t key[SEL_KPT];
+    #pragma unroll
+    for (int j = 0; j < SEL_KPT; ++j)
+    {
+        const int g = g_lo + j * 1024 + tid;
+        key[j] = (j < nj && g < vis) ? okey(sc[g]) : 0u;
+    }
+    hist[tid >> 8][tid & 255] = 0;
+    cl.sync();   // every block of the cluster runs and has cleared its histograms
+    uint32_t pre = 0, mask = 0, need = K;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p)
+    {
+        const int shift = 24 - 8 * p;
+        #pragma unroll
+        for (int j = 0; j < SEL_KPT; ++j)
+        {
+            if (j >= nj) break;
+            const int g = g_lo + j * 1024 + tid;
+            const bool in = g < vis && (key[j] & mask) == pre;
+            const int bin = in ? (int) ((key[j] >> shift) & 255) : -1;
+            const uint32_t peers = __match_any_sync(0xffffffffu, bin);
+            if (in && (peers & ((1u << lane) - 1u)) == 0) atomicAdd(&hist[p][bin], (uint32_t) __popc(peers));
+        }
+        cl.sync();
+        // thread i < 256 holds bin 255 - i; the inclusive scan gives S(bin) = number of keys in bins >= bin
+        uint32_t t = 0, s = 0;
+        if (tid < 256)
+        {
+            const int bin = 255 - tid;
+            #pragma unroll
+            for (int c = 0; c < SEL_CL; ++c) t += cl.map_shared_rank(&hist[p][0], c)[bin];
+            s = t;
+            #pragma unroll
+            for (int o = 1; o < 32; o <<= 1)
+            {
+                const uint32_t v = __shfl_up_sync(0xffffffffu, s, o);
+                if (lane >= o) s += v;
+            }
+            if (lane == 31) wsum[warp] = s;
+        }
+        __syncthreads();
+        if (tid < 256)
+        {
+            for (int w = 0; w < warp; ++w) s += wsum[w];
+            // the serial loop takes the largest bin >= 1 with S(bin) >= need, else bin 0 (S(0) >= need always holds)
+            if (s >= need && s - t < need)
+            {
+                prefix_s = pre | ((uint32_t) (255 - tid) << shift);
+                need_s = need - (s - t);
+            }
+        }
+        __syncthreads();
+        pre = prefix_s; need = need_s; mask |= 255u << shift;
+        // wsum / prefix_s are rewritten only after the next cluster barrier, which every thread passes after this read
+    }
+    // this block's keys above and equal to the threshold
+    int gt = 0, eq = 0;
+    #pragma unroll
+    for (int j = 0; j < SEL_KPT; ++j)
+    {
+        if (j >= nj) break;
+        const int g = g_lo + j * 1024 + tid;
+        gt += g < vis && key[j] > pre;
+        eq += g < vis && key[j] == pre;
+    }
+    gt = __reduce_add_sync(0xffffffffu, gt);
+    eq = __reduce_add_sync(0xffffffffu, eq);
+    if (lane == 0) { wtk[warp] = gt; weq[warp] = eq; }
+    __syncthreads();
+    if (tid == 0)
+    {
+        int a = 0, b = 0;
+        for (int w = 0; w < 32; ++w) { a += wtk[w]; b += weq[w]; }
+        blk_gt = a; blk_eq = b;
+    }
+    cl.sync();
+    if (tid == 0)
+    {
+        int base = 0, eqb = 0;
+        for (int c = 0; c < rank; ++c)
+        {
+            const int cg_ = *cl.map_shared_rank(&blk_gt, c), ce = *cl.map_shared_rank(&blk_eq, c);
+            base += cg_ + min(max((int) need - eqb, 0), ce);
+            eqb += ce;
+        }
+        base_s = base; eqb_s = eqb;
+    }
+    __syncthreads();
+    const uint32_t lt = (1u << lane) - 1u;
+    int eq_before = eqb_s, base = base_s;   // ties and groups taken before this chunk, cluster-wide
+    #pragma unroll
+    for (int j = 0; j < SEL_KPT; ++j)
+    {
+        if (j >= nj) break;
+        const int g = g_lo + j * 1024 + tid;
+        const uint32_t k = key[j];
+        const bool gtk = g < vis && k > pre, eqk = g < vis && k == pre;
+        const uint32_t be = __ballot_sync(0xffffffffu, eqk);
+        if (lane == 0) weq[warp] = __popc(be);
+        __syncthreads();
+        int eq_w = 0, eq_all = 0;
+        for (int w = 0; w < 32; ++w) { const int c = weq[w]; eq_w += w < warp ? c : 0; eq_all += c; }
+        const int eq_rank = eq_before + eq_w + __popc(be & lt);
+        const bool take = gtk || (eqk && eq_rank < (int) need);
+        const uint32_t bt = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) wtk[warp] = __popc(bt);
+        __syncthreads();
+        int tk_w = 0, tk_all = 0;
+        for (int w = 0; w < 32; ++w) { const int c = wtk[w]; tk_w += w < warp ? c : 0; tk_all += c; }
+        if (take)
+        {
+            const int slot = base + tk_w + __popc(bt & lt);
+            out[slot * 4 + 0] = 4 * g; out[slot * 4 + 1] = 4 * g + 1; out[slot * 4 + 2] = 4 * g + 2; out[slot * 4 + 3] = 4 * g + 3;
+        }
+        base += tk_all;
+        eq_before += eq_all;
+        __syncthreads();
+    }
+    if (rank == 0)
+    {
+        // K groups are taken in all: the unpooled tail follows them
+        for (int t = 4 * vis + tid; t <= pos; t += 1024) out[4 * K + t - 4 * vis] = t;
+        if (tid == 0) cnt[r] = 4 * K + (pos + 1 - 4 * vis);
+    }
+    cl.sync();   // no block leaves while another may still read its blk_gt / blk_eq
 }
 
 }  // namespace q4qsa
@@ -821,7 +988,10 @@ int qwen4_qsa_select(const void* qi, const void* pooled, int R, const void* pos0
     else
         q4qsa::score_tc_kernel<<<dim3((ld + 63) / 64, (R + 15) / 16), 128, 0, st>>>(
             (const float*) qi, (const __nv_bfloat16*) pooled, R, (const int*) pos0, ld, (float*) scores);
-    q4qsa::select2_kernel<<<R, 1024, 0, st>>>((const float*) scores, R, (const int*) pos0, ld, (int*) sel, (int*) cnt, sel_ld);
+    if (R <= 8)
+        q4qsa::select2_cl_kernel<<<dim3(q4qsa::SEL_CL, R), 1024, 0, st>>>((const float*) scores, R, (const int*) pos0, ld, (int*) sel, (int*) cnt, sel_ld);
+    else
+        q4qsa::select2_kernel<<<R, 1024, 0, st>>>((const float*) scores, R, (const int*) pos0, ld, (int*) sel, (int*) cnt, sel_ld);
     return (int) cudaGetLastError();
 }
 
