@@ -108,7 +108,8 @@ pub fn dense_mode() -> DenseMode {
 pub enum Prec { Nvfp4, Fp8, Bf16 }
 
 /// QWEN4_HC_FP4=1: hyper-connection mixes in NVFP4 (one RTN per-tensor scale) instead of per-row FP8 in mixed mode:
-/// 0.7 ms less per k = 3 verify (17.0 vs. 17.7 ms), KL vs. BF16 0.278 instead of 0.200.
+/// KL vs. BF16 0.278 instead of 0.200, and no faster since the FP8 mixes use the fused hc_down_fp8_mid2 /
+/// hc_upmix_fp8 kernels (k = 3 spec round 20.2 vs. 19.9 ms).
 fn hc_prec() -> Prec {
     if std::env::var("QWEN4_HC_FP4").as_deref() == Ok("1") { Prec::Nvfp4 } else { Prec::Fp8 }
 }
@@ -223,6 +224,7 @@ impl Hc {
         let up = ck.get(&format!("{key}.input_mix_weight_up.weight")).to_kind(Kind::BFloat16).contiguous();
         let down_l = DenseLin::from_bf16(w.shallow_clone(), hc_prec(), true);
         let up_l = DenseLin::from_bf16(up.shallow_clone(), hc_prec(), true);
+        assert!(down_l.k == F && up_l.k == RK, "qwen4: HC mix shapes (the fused FP8 decode kernels assume K = 8192 / 256)");
         Hc { w1, w_bf16: w, up_bf16: up, down_l, up_l, inject }
     }
 
@@ -267,19 +269,27 @@ impl Hc {
             None => ffi::hc_norm(x, r, &self.w1, &n),
         }
         let t = emp(&[r, RK], Kind::Float);
-        if let DecWeight::Nvfp4 { codes, scales, scale2 } = &self.down_l.dec {
-            let ws_b = ffi::gemv_ws_bytes(r.min(8), self.down_l.n, self.down_l.k);
-            let ws = emp(&[ws_b], Kind::Uint8);
-            ffi::hc_down_nvfp4_mid2(&n, r, codes, scales, *scale2, self.down_l.k, self.down_l.n, &t, post.as_ref(), self.inject, &ws);
-        } else {
-            let d = self.down_l.fwd(&n);
-            ffi::hc_mid2(&d, &t, post.as_ref(), r, self.inject);
+        match &self.down_l.dec {
+            DecWeight::Nvfp4 { codes, scales, scale2 } => {
+                let ws_b = ffi::gemv_ws_bytes(r.min(8), self.down_l.n, self.down_l.k);
+                let ws = emp(&[ws_b], Kind::Uint8);
+                ffi::hc_down_nvfp4_mid2(&n, r, codes, scales, *scale2, self.down_l.k, self.down_l.n, &t, post.as_ref(), self.inject, &ws);
+            }
+            // fused FP8 GEMV + split-K reduce + mid2 (K = 8192), bitwise equal to fp8_gemv + hc_mid2
+            DecWeight::Fp8 { q, row_scale } => ffi::hc_down_fp8_mid2(&n, r, q, row_scale, self.down_l.n, &t, post.as_ref(), self.inject),
+            DecWeight::Bf16 => {
+                let d = self.down_l.fwd(&n);
+                ffi::hc_mid2(&d, &t, post.as_ref(), r, self.inject);
+            }
         }
-        if let DecWeight::Nvfp4 { codes, scales, scale2 } = &self.up_l.dec {
-            ffi::hc_upmix_nvfp4(&t, r, codes, scales, *scale2, &n, &mixed);
-        } else {
-            let g = self.up_l.fwd(&t);
-            ffi::hc_mix2(&g, &n, &mixed, r);
+        match &self.up_l.dec {
+            DecWeight::Nvfp4 { codes, scales, scale2 } => ffi::hc_upmix_nvfp4(&t, r, codes, scales, *scale2, &n, &mixed),
+            // fused FP8 GEMV + mix2, bitwise equal to fp8_gemv + hc_mix2
+            DecWeight::Fp8 { q, row_scale } => ffi::hc_upmix_fp8(&t, r, q, row_scale, &n, &mixed),
+            DecWeight::Bf16 => {
+                let g = self.up_l.fwd(&t);
+                ffi::hc_mix2(&g, &n, &mixed, r);
+            }
         }
         (post, mixed)
     }

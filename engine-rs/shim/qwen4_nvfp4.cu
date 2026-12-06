@@ -788,6 +788,172 @@ __global__ __launch_bounds__(128) void fp8_gemv_splitk(const float* __restrict__
     }
 }
 
+// Fused HC decode down [N = 256 | 260, 8192] per-row FP8 GEMV + split-K reduce + mid2. One block per G output rows,
+// warp w = K slice w (1024 wide, the same 8 slices as fp8_gemv_splitk), so the per-output order is unchanged: lane
+// partial over the slice's two 512 steps, warp_sum, * row_scale, then slices 0..7 summed from 0 in a fixed order.
+// All G x 2 weight loads of a warp are issued up front; the slice partials meet in shared memory instead of a DRAM
+// workspace, and t / post are written directly (no splitk_reduce / mid2 launches).
+template <int MT, int G>
+__global__ __launch_bounds__(256) void hc_down_fp8_mid2_kernel(const float* __restrict__ x, int M,
+                                                              const uint8_t* __restrict__ q, const float* __restrict__ row_scale,
+                                                              int N, float* __restrict__ t, float* __restrict__ post, int inject)
+{
+    constexpr int K = 8192, KS = 1024;
+    __shared__ float red[8][G][MT];
+    const int sl = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n0 = blockIdx.x * G;
+    uint4 qb[G][2];
+    #pragma unroll
+    for (int g = 0; g < G; ++g)
+    {
+        int n = min(n0 + g, N - 1);
+        const uint8_t* qr = q + (int64_t) n * K + sl * KS + lane * 16;
+        qb[g][0] = __ldg(reinterpret_cast<const uint4*>(qr));
+        qb[g][1] = __ldg(reinterpret_cast<const uint4*>(qr + 512));
+    }
+    float acc[G][MT];
+    #pragma unroll
+    for (int g = 0; g < G; ++g)
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) acc[g][m] = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j)
+    {
+        const int k = sl * KS + j * 512 + lane * 16;
+        float wf[G][16];
+        #pragma unroll
+        for (int g = 0; g < G; ++g)
+        {
+            uint32_t words[4] = {qb[g][j].x, qb[g][j].y, qb[g][j].z, qb[g][j].w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                float2 f0 = e4m3x2_f2(words[i] & 0xFFFFu);
+                float2 f1 = e4m3x2_f2(words[i] >> 16);
+                wf[g][4 * i + 0] = f0.x; wf[g][4 * i + 1] = f0.y;
+                wf[g][4 * i + 2] = f1.x; wf[g][4 * i + 3] = f1.y;
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < MT; ++m)
+        {
+            const float* xm = x + (int64_t) (m < M ? m : M - 1) * K + k;  // rows m >= M: computed, never stored
+            float4 x0 = *(const float4*) (xm + 0), x1 = *(const float4*) (xm + 4);
+            float4 x2 = *(const float4*) (xm + 8), x3 = *(const float4*) (xm + 12);
+            #pragma unroll
+            for (int g = 0; g < G; ++g)
+                acc[g][m] += x0.x * wf[g][0] + x0.y * wf[g][1] + x0.z * wf[g][2] + x0.w * wf[g][3]
+                           + x1.x * wf[g][4] + x1.y * wf[g][5] + x1.z * wf[g][6] + x1.w * wf[g][7]
+                           + x2.x * wf[g][8] + x2.y * wf[g][9] + x2.z * wf[g][10] + x2.w * wf[g][11]
+                           + x3.x * wf[g][12] + x3.y * wf[g][13] + x3.z * wf[g][14] + x3.w * wf[g][15];
+        }
+    }
+    #pragma unroll
+    for (int g = 0; g < G; ++g)
+    {
+        float sc = __ldg(row_scale + min(n0 + g, N - 1));
+        #pragma unroll
+        for (int m = 0; m < MT; ++m)
+        {
+            float v = warp_sum(acc[g][m]) * sc;
+            if (lane == 0) red[sl][g][m] = v;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < G * MT)
+    {
+        const int g = threadIdx.x / MT, m = threadIdx.x % MT, o = n0 + g;
+        if (m >= M || o >= N) return;
+        float s = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) s += red[i][g][m];
+        if (o < 256)
+        {
+            float a = s * 0.25f;
+            t[(int64_t) m * 256 + o] = a / (1.0f + __expf(-a));
+        }
+        else if (inject && o < 260)
+        {
+            post[(int64_t) m * 4 + (o - 256)] = 2.0f / (1.0f + __expf(-s * 0.25f));
+        }
+    }
+}
+
+// Fused HC decode up [8192, 256] per-row FP8 GEMV + mix2. Half-warp per output column i: it loads the 4 stream rows
+// s * 2048 + i up front and reads each t row once for all of them; the dot products keep fp8_gemv_k256's order (lane * 16
+// slice, halfwarp_sum, * row_scale; lane 0's sum is broadcast), then lane 4 m + s applies stream s's gate for row m and
+// lane 4 m adds the four streams as mix2_kernel does, so g [M, 8192] never goes to memory.
+template <int MT>
+__global__ __launch_bounds__(128) void hc_upmix_fp8_kernel(const float* __restrict__ t, int M,
+                                                          const uint8_t* __restrict__ q, const float* __restrict__ row_scale,
+                                                          const float* __restrict__ n_in, float* __restrict__ mixed)
+{
+    constexpr int D = 2048, F = 8192, P = (MT * 4 + 15) / 16;
+    const int hw = threadIdx.x >> 4, lane = threadIdx.x & 15;
+    const int i = blockIdx.x * 8 + hw;
+    uint4 qb[4];
+    float sc[4];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s)
+    {
+        const int row = s * D + i;
+        qb[s] = __ldg(reinterpret_cast<const uint4*>(q + (int64_t) row * 256 + lane * 16));
+        sc[s] = __ldg(row_scale + row);
+    }
+    // slot p of this lane: row m = (p * 16 + lane) / 4, stream lane % 4
+    float nv[P], gv[P];
+    #pragma unroll
+    for (int p = 0; p < P; ++p)
+    {
+        const int m = (p * 16 + lane) >> 2;
+        nv[p] = m < M ? n_in[(int64_t) m * F + (lane & 3) * D + i] : 0.f;
+        gv[p] = 0.f;
+    }
+    float wf[4][16];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s)
+    {
+        uint32_t words[4] = {qb[s].x, qb[s].y, qb[s].z, qb[s].w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            float2 f0 = e4m3x2_f2(words[j] & 0xFFFFu);
+            float2 f1 = e4m3x2_f2(words[j] >> 16);
+            wf[s][4 * j + 0] = f0.x; wf[s][4 * j + 1] = f0.y;
+            wf[s][4 * j + 2] = f1.x; wf[s][4 * j + 3] = f1.y;
+        }
+    }
+    const int k = lane * 16;
+    #pragma unroll
+    for (int m = 0; m < MT; ++m)
+    {
+        const float* xm = t + (int64_t) (m < M ? m : M - 1) * 256 + k;
+        float4 x0 = *(const float4*) (xm + 0), x1 = *(const float4*) (xm + 4);
+        float4 x2 = *(const float4*) (xm + 8), x3 = *(const float4*) (xm + 12);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s)
+        {
+            const float* w = wf[s];
+            float acc = x0.x * w[0] + x0.y * w[1] + x0.z * w[2] + x0.w * w[3]
+                      + x1.x * w[4] + x1.y * w[5] + x1.z * w[6] + x1.w * w[7]
+                      + x2.x * w[8] + x2.y * w[9] + x2.z * w[10] + x2.w * w[11]
+                      + x3.x * w[12] + x3.y * w[13] + x3.z * w[14] + x3.w * w[15];
+            float g = __shfl_sync(0xffffffffu, halfwarp_sum(acc), 0, 16) * sc[s];
+            if (m * 4 + s == (m >> 2) * 16 + lane) gv[m >> 2] = g;  // rows m >= M: discarded (nv 0, no store)
+        }
+    }
+    #pragma unroll
+    for (int p = 0; p < P; ++p)
+    {
+        const int m = (p * 16 + lane) >> 2;
+        float v = nv[p] / (1.0f + __expf(-gv[p]));
+        float v1 = __shfl_down_sync(0xffffffffu, v, 1, 16);
+        float v2 = __shfl_down_sync(0xffffffffu, v, 2, 16);
+        float v3 = __shfl_down_sync(0xffffffffu, v, 3, 16);
+        if ((lane & 3) == 0 && m < M) mixed[(int64_t) m * D + i] = ((v + v1) + (v2 + v3)) * 0.25f;
+    }
+}
+
 // BF16 W16A32 GEMV (exact BF16 baseline, K % 256 == 0): 32 lanes x 8 bf16 (uint4) = 512B coalesced read.
 template <int MT>
 __global__ __launch_bounds__(128) void bf16_gemv_k256(const float* __restrict__ x, int M,
@@ -1482,6 +1648,46 @@ int qwen4_hc_upmix_nvfp4(const void* t, int M, const void* w, const void* s, flo
         else if (mm <= 4) q4fp4::hc_upmix_nvfp4_kernel<4><<<g, 128, 0, st>>>(tr, mm, (const uint8_t*) w, (const uint8_t*) s, scale2, nr, mr);
         else q4fp4::hc_upmix_nvfp4_kernel<8><<<g, 128, 0, st>>>(tr, mm, (const uint8_t*) w, (const uint8_t*) s, scale2, nr, mr);
         r0 += mm;
+    }
+    return (int) cudaGetLastError();
+}
+
+int qwen4_hc_down_fp8_mid2(const void* x, int M, const void* q, const void* row_scale, int N,
+                           void* t_out, void* post_out, int inject, cudaStream_t st)
+{
+    constexpr int G = 4;
+    dim3 g((N + G - 1) / G);
+    for (int r0 = 0; r0 < M; r0 += 8)
+    {
+        int mm = (M - r0) > 8 ? 8 : (M - r0);
+        const float* xr = (const float*) x + (int64_t) r0 * 8192;
+        float* tr = (float*) t_out + (int64_t) r0 * 256;
+        float* pr = post_out ? ((float*) post_out + (int64_t) r0 * 4) : nullptr;
+        const uint8_t* qq = (const uint8_t*) q;
+        const float* rs = (const float*) row_scale;
+        if (mm == 1) q4fp4::hc_down_fp8_mid2_kernel<1, G><<<g, 256, 0, st>>>(xr, mm, qq, rs, N, tr, pr, inject);
+        else if (mm <= 2) q4fp4::hc_down_fp8_mid2_kernel<2, G><<<g, 256, 0, st>>>(xr, mm, qq, rs, N, tr, pr, inject);
+        else if (mm <= 4) q4fp4::hc_down_fp8_mid2_kernel<4, G><<<g, 256, 0, st>>>(xr, mm, qq, rs, N, tr, pr, inject);
+        else q4fp4::hc_down_fp8_mid2_kernel<8, G><<<g, 256, 0, st>>>(xr, mm, qq, rs, N, tr, pr, inject);
+    }
+    return (int) cudaGetLastError();
+}
+
+int qwen4_hc_upmix_fp8(const void* t, int M, const void* q, const void* row_scale, const void* n_in, void* mixed, cudaStream_t st)
+{
+    dim3 g(q4fp4::H / 8);
+    for (int r0 = 0; r0 < M; r0 += 8)
+    {
+        int mm = (M - r0) > 8 ? 8 : (M - r0);
+        const float* tr = (const float*) t + (int64_t) r0 * 256;
+        const float* nr = (const float*) n_in + (int64_t) r0 * (4 * q4fp4::H);
+        float* mr = (float*) mixed + (int64_t) r0 * q4fp4::H;
+        const uint8_t* qq = (const uint8_t*) q;
+        const float* rs = (const float*) row_scale;
+        if (mm == 1) q4fp4::hc_upmix_fp8_kernel<1><<<g, 128, 0, st>>>(tr, mm, qq, rs, nr, mr);
+        else if (mm <= 2) q4fp4::hc_upmix_fp8_kernel<2><<<g, 128, 0, st>>>(tr, mm, qq, rs, nr, mr);
+        else if (mm <= 4) q4fp4::hc_upmix_fp8_kernel<4><<<g, 128, 0, st>>>(tr, mm, qq, rs, nr, mr);
+        else q4fp4::hc_upmix_fp8_kernel<8><<<g, 128, 0, st>>>(tr, mm, qq, rs, nr, mr);
     }
     return (int) cudaGetLastError();
 }

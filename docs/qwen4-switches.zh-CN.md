@@ -23,7 +23,7 @@ Qwen4 路径没有 profile 文件：所有默认值都编译在代码里（或�
 | `QWEN4_DFLASH_K` | `3`（限制在 0..7） | 每轮草稿数，最多为草稿模型的 `block_size − 1`（7）。`0`：不加载草稿模型。 | L2 |
 | `QWEN4_DFLASH_FP4` | 开（`=0` 用 FP8） | 草稿模型的输出头（目标模型 `lm_head` 的副本）用 NVFP4（286 MB，整个词表的一次草稿约 1.1 ms）；`0`：逐行 FP8。只改变提出哪些草稿。 | L2 |
 | `QWEN4_DENSE_MODE` | `mixed` | 稠密（非专家）线性层 decode 副本的精度；prefill 始终用它们的 BF16 权重。`mixed`：GDN `in_proj_qkvz` / `out_proj` 和共享专家用 NVFP4；注意力 q/k/v/o、QSA indexer、hyper-connection 混合、PLE 的 key / value 投影和 `lm_head` 用逐行 FP8；router、`shared_expert_gate` 和 GDN a / b 保持 BF16。`fp8`：原本 NVFP4 的也改用 FP8。`bf16`：不做量化副本（decode 更慢，占用更多内存）。与 `bf16` 相比的 decode logits（1,695 行 teacher forcing）：`mixed` KL 0.200 / top-1 0.866，`fp8` 0.142 / 0.902；仅把 BF16 decode 的激活舍入到 BF16 就有 0.113 / 0.912。 | L3 |
-| `QWEN4_HC_FP4` | 关（`=1`） | 在 `QWEN4_DENSE_MODE=mixed` 下，hyper-connection 混合改用 NVFP4，不用逐行 FP8。k = 3 的一次 verify 少 0.7 ms（17.0 对 17.7 ms），与 `bf16` 的 KL 从 0.200 变为 0.278。 | L3 |
+| `QWEN4_HC_FP4` | 关（`=1`） | 在 `QWEN4_DENSE_MODE=mixed` 下，hyper-connection 混合改用 NVFP4，不用逐行 FP8。FP8 混合改用融合 kernel 后并不更快（k = 3 每轮投机 20.2 对 19.9 ms），与 `bf16` 的 KL 从 0.200 变为 0.278。 | L3 |
 | `QWEN4_KV_TOKENS` | `262144` | KV 池大小（token，向下取到 4 的倍数，最少 1,024），平均分给各个存储。单个请求（prompt + 输出）最多用到所在存储的份额减去几行；`start-qwen4.sh` 把引擎日志里的上限（`max_len`）作为 `--max-model-len` 传给前端。 | — |
 | `QWEN4_SERVE_STORES` | `1`（1..4） | 序列存储数。每个存储保留已提交的历史和 prompt 检查点，用于完全相同前缀的复用（GDN 递推状态无法回退）；没有任何存储持有其前缀的 prompt 占用最久未用的那个。请求仍然一个接一个地运行：多个存储只是让更多对话保持热状态，代价是每个的上下文更短。 | — |
 | `QWEN4_SERVE_CKPT` | 开（`=0` 关） | 在 prompt 最后一个 `<\|im_start\|>` 处保存检查点（GDN 和 conv 状态、QSA indexer 环、PLE 窗口、DFlash2 上下文）。对话的下一轮恢复检查点，只 prefill 后面的部分，即使客户端回传的上一轮回复与生成的 token 对不上。 | L1 |
