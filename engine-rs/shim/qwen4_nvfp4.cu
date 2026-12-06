@@ -33,21 +33,40 @@ __device__ __forceinline__ float halfwarp_sum(float v)
     return v;
 }
 
-// Two E2M1 codes (low byte of b) -> float2 in one cvt. The f16x2 form assembles at PTX ISA 9.0 (CUDA 13.0, the CI
-// toolkit; the bf16x2 form needs ISA 9.2), and every E2M1 value is exact in FP16, so the floats are the same.
+// Native pair unpack (PTX ISA 9.7.10.24 "cvt": cvt.rn.f16x2.e2m1x2 / .e4m3x2, then cvt.f32.f16; mov.b32 vector
+// unpack 9.7.10.3). Every E2M1 / finite E4M3 value is exact in FP16, so the f16 hop loses nothing (-0 and NaN kept).
+// Low nibble/byte -> lower f16 half -> .x; high -> upper half -> .y. Only byte 0 (b8) / bytes 0-1 (b16) are read.
 __device__ __forceinline__ float2 e2m1x2_f2(uint32_t b)
 {
-    uint32_t r;
-    asm("{ .reg .b8 b8; cvt.u8.u32 b8, %1; cvt.rn.f16x2.e2m1x2 %0, b8; }" : "=r"(r) : "r"(b));
-    return __half22float2(*reinterpret_cast<const __half2*>(&r));
+    float2 r;
+    asm("{\n\t"
+        ".reg .b8 q0, q1, q2, q3;\n\t"
+        ".reg .b16 lo, hi;\n\t"
+        ".reg .b32 h2;\n\t"
+        "mov.b32 {q0, q1, q2, q3}, %2;\n\t"
+        "cvt.rn.f16x2.e2m1x2 h2, q0;\n\t"
+        "mov.b32 {lo, hi}, h2;\n\t"
+        "cvt.f32.f16 %0, lo;\n\t"
+        "cvt.f32.f16 %1, hi;\n\t"
+        "}"
+        : "=f"(r.x), "=f"(r.y) : "r"(b));
+    return r;
 }
 
-// Two E4M3 bytes (low 16 bits of b) -> float2 in one cvt; every finite E4M3 value (|x| <= 448, down to 2^-9) is exact in FP16.
 __device__ __forceinline__ float2 e4m3x2_f2(uint32_t b)
 {
-    uint32_t r;
-    asm("{ .reg .b16 b16; cvt.u16.u32 b16, %1; cvt.rn.f16x2.e4m3x2 %0, b16; }" : "=r"(r) : "r"(b));
-    return __half22float2(*reinterpret_cast<const __half2*>(&r));
+    float2 r;
+    asm("{\n\t"
+        ".reg .b16 p0, p1, lo, hi;\n\t"
+        ".reg .b32 h2;\n\t"
+        "mov.b32 {p0, p1}, %2;\n\t"
+        "cvt.rn.f16x2.e4m3x2 h2, p0;\n\t"
+        "mov.b32 {lo, hi}, h2;\n\t"
+        "cvt.f32.f16 %0, lo;\n\t"
+        "cvt.f32.f16 %1, hi;\n\t"
+        "}"
+        : "=f"(r.x), "=f"(r.y) : "r"(b));
+    return r;
 }
 
 __device__ __forceinline__ float e4m3_f(uint8_t b)
@@ -57,49 +76,94 @@ __device__ __forceinline__ float e4m3_f(uint8_t b)
     return (float) f;
 }
 
-// E2M1 nibble of v (round to nearest on the grid 0, .5, 1, 1.5, 2, 3, 4, 6, ties to the even code);
-// values that round to 0 keep a clear sign bit, so load-time codes of negative near-zero weights are 0x0, not 0x8.
+// float -> E2M1 code (bits 3..0), RNE on the code index, saturating. Branch-free: 7 compares + selects.
+// Unordered compares (!(a <= x), !(a < x)) make NaN count as "above" every midpoint -> index 7, sign 0.
+// Ties: 0.25/1.25/2.5/5 round down (to the even index), 0.75/1.75/3.5 round up. Sign only if v < -0.25,
+// i.e. v < 0 with a non-zero index, so -0, negative subnormals and [-0.25, 0) give 0x0.
+// (Not cvt.rn.satfinite.e2m1x2.f32: the PTX ISA does not specify the sign of results that round to zero.)
 __device__ __forceinline__ uint32_t quant_e2m1(float v)
 {
     const float a = fabsf(v);
-    const uint32_t mag = a <= 0.25f ? 0u : a < 0.75f ? 1u : a <= 1.25f ? 2u : a < 1.75f ? 3u
-                       : a <= 2.5f ? 4u : a < 3.5f ? 5u : a <= 5.f ? 6u : 7u;
-    return mag | (v < 0.f && mag ? 8u : 0u);
+    uint32_t i = (uint32_t) !(a <= 0.25f);
+    i += (uint32_t) !(a < 0.75f);
+    i += (uint32_t) !(a <= 1.25f);
+    i += (uint32_t) !(a < 1.75f);
+    i += (uint32_t) !(a <= 2.5f);
+    i += (uint32_t) !(a < 3.5f);
+    i += (uint32_t) !(a <= 5.0f);
+    return i | (v < -0.25f ? 8u : 0u);
 }
 
-// D += A * B on the block-scaled FP4 tensor core: m16n8k64, E2M1 x E2M1, one UE4M3 scale per 16 K (scale_vec::4X).
-__device__ __forceinline__ void mma_fp4(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb)
+// D += (A * SF_A) x (B * SF_B), m16n8k64 E2M1 x E2M1 -> F32, UE4M3 scale per 16 K (PTX ISA 9.7.16.3 "Block Scaling
+// for mma.sync", 9.7.16.5.11 "Matrix Fragments for mma.m16n8k64", 9.7.16.5.14 "mma"). scale_vec::4X uses all 4 bytes,
+// so byte-id must be 0; thread-id-a 0 -> SF_A from quad lanes 0/1 (rows g / g+8), thread-id-b 0 -> SF_B from lane 0.
+// volatile: must not be elided or moved across the __syncthreads() guarding the smem B tiles. C aliases D.
+__device__ __forceinline__ void mma_fp4(float (&d)[4], const uint32_t (&a)[4],
+                                        uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb)
 {
-    asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{%11,%12},%13,{%14,%15};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
-                   "r"(sfa), "h"((uint16_t) 0), "h"((uint16_t) 0), "r"(sfb), "h"((uint16_t) 0), "h"((uint16_t) 0));
+    const uint16_t z = 0;
+    asm volatile(
+        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {%11, %12}, %13, {%14, %15};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+          "r"(sfa), "h"(z), "h"(z), "r"(sfb), "h"(z), "h"(z));
+}
+
+// NVFP4 block of 16: E4M3 block scale + 16 E2M1 codes (activation quantizer; SPEC S5 op order, each op FP32 RNE).
+// t = (am * g) * c6 (c6 = nearest FP32 to 1/6) -> E4M3 RNE satfinite -> sf; mul = g / sf (0 if !(sf > 0)).
+__device__ __forceinline__ void nvfp4_block(const float (&f)[16], float am, float g,
+                                            uint32_t& word0, uint32_t& word1, uint8_t& scale)
+{
+    const float c6 = __uint_as_float(0x3E2AAAABu);
+    const float t = __fmul_rn(__fmul_rn(am, g), c6);
+    const uint8_t s8 = (uint8_t) __nv_cvt_float_to_fp8(t, __NV_SATFINITE, __NV_E4M3);
+    const float sf = e4m3_f(s8);
+    const float mul = sf > 0.f ? __fdiv_rn(g, sf) : 0.f;
+    uint32_t w0 = 0, w1 = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        w0 |= quant_e2m1(__fmul_rn(f[i], mul)) << (4 * i);
+        w1 |= quant_e2m1(__fmul_rn(f[8 + i], mul)) << (4 * i);
+    }
+    word0 = w0; word1 = w1; scale = s8;
 }
 
 // ---- Load-time quantizers ----
-__global__ void quant_nvfp4_bf16_kernel(const __nv_bfloat16* __restrict__ w, int N, int K, float scale2,
-                                        uint8_t* __restrict__ codes, uint8_t* __restrict__ scales)
+// BF16 [N, K] -> NVFP4: one thread per 16-element block. raw = amax / (6 * scale2) -> E4M3 RNE satfinite;
+// mul = 1 / (sf * scale2). 64-bit indexing: N * K exceeds 2^31 for the largest tensors.
+// Scalar BF16 loads: load-time only, and no alignment beyond 2 bytes is assumed for w.
+__global__ __launch_bounds__(256) void quant_nvfp4_bf16_kernel(const __nv_bfloat16* __restrict__ w, int N, int K, float scale2,
+                                                               uint8_t* __restrict__ codes, uint8_t* __restrict__ scales)
 {
-    int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t total_blk = (int64_t) N * (K / 16);
-    if (idx >= total_blk) return;
-    int n = (int) (idx / (K / 16)), b = (int) (idx % (K / 16));
-    const __nv_bfloat16* src = w + (int64_t) n * K + b * 16;
-    float f[16], amax = 0.f;
+    const int nb = K / 16;
+    const int64_t idx = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (idx >= (int64_t) N * nb) return;
+    const int64_t n = idx / nb;
+    const int b = (int) (idx - n * nb);
+    const __nv_bfloat16* p = w + n * K + (int64_t) b * 16;
+    float f[16];
+    float am = 0.f;
     #pragma unroll
-    for (int i = 0; i < 16; ++i) { f[i] = __bfloat162float(src[i]); amax = fmaxf(amax, fabsf(f[i])); }
-    float raw_sf = scale2 > 0.f ? (amax / (6.0f * scale2)) : 0.f;
-    __nv_fp8_storage_t sf8 = __nv_cvt_float_to_fp8(raw_sf, __NV_SATFINITE, __NV_E4M3);
-    float sf = e4m3_f((uint8_t) sf8);
-    float mul = (sf > 0.f && scale2 > 0.f) ? (1.0f / (sf * scale2)) : 0.f;
-    uint32_t w0 = 0u, w1 = 0u;
+    for (int i = 0; i < 16; ++i)
+    {
+        f[i] = __bfloat162float(p[i]);
+        am = fmaxf(am, fabsf(f[i]));
+    }
+    const float raw = scale2 > 0.f ? __fdiv_rn(am, __fmul_rn(6.0f, scale2)) : 0.f;
+    const uint8_t s8 = (uint8_t) __nv_cvt_float_to_fp8(raw, __NV_SATFINITE, __NV_E4M3);
+    const float sf = e4m3_f(s8);
+    const float mul = (sf > 0.f && scale2 > 0.f) ? __fdiv_rn(1.0f, __fmul_rn(sf, scale2)) : 0.f;
+    uint32_t w0 = 0, w1 = 0;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) w0 |= quant_e2m1(f[i] * mul) << (4 * i);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) w1 |= quant_e2m1(f[8 + i] * mul) << (4 * i);
-    *reinterpret_cast<uint2*>(codes + (int64_t) n * (K / 2) + b * 8) = make_uint2(w0, w1);
-    scales[(int64_t) n * (K / 16) + b] = (uint8_t) sf8;
+    for (int i = 0; i < 8; ++i)
+    {
+        w0 |= quant_e2m1(__fmul_rn(f[i], mul)) << (4 * i);
+        w1 |= quant_e2m1(__fmul_rn(f[8 + i], mul)) << (4 * i);
+    }
+    *reinterpret_cast<uint2*>(codes + n * (K / 2) + (int64_t) b * 8) = make_uint2(w0, w1);
+    scales[n * nb + b] = s8;
 }
 
 __global__ __launch_bounds__(256) void quant_fp8_bf16_kernel(const __nv_bfloat16* __restrict__ w, int N, int K,
@@ -181,16 +245,11 @@ __global__ __launch_bounds__(128) void act_quant_nvfp4_k2048_kernel(const InT* _
     }
     __syncthreads();
     float g = 1.0f / red[0];
-    __nv_fp8_storage_t sf8 = __nv_cvt_float_to_fp8(am * g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
-    float sf = e4m3_f((uint8_t) sf8);
-    float mul = sf > 0.f ? (g / sf) : 0.f;
-    uint32_t w0 = 0u, w1 = 0u;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) w0 |= quant_e2m1(f[i] * mul) << (4 * i);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) w1 |= quant_e2m1(f[8 + i] * mul) << (4 * i);
+    uint32_t w0, w1;
+    uint8_t s8;
+    nvfp4_block(f, am, g, w0, w1, s8);
     *reinterpret_cast<uint2*>(codes + (int64_t) r * 1024 + b * 8) = make_uint2(w0, w1);
-    scales[(int64_t) r * 128 + b] = (uint8_t) sf8;
+    scales[(int64_t) r * 128 + b] = s8;
 }
 
 // 1-pass warp-per-row K=512 quantizer: 8 warps/block = 8 rows, 32 lanes = 32 blocks of 16 elems (zero smem, zero syncthreads).
@@ -238,16 +297,11 @@ __global__ __launch_bounds__(256) void act_quant_nvfp4_k512_kernel(const InT* __
     float rs = rmax > 0.f ? (rmax / (6.0f * 448.0f)) : 1.0f;
     if (lane == 0) row_scale[r] = rs;
     float g = 1.0f / rs;
-    __nv_fp8_storage_t sf8 = __nv_cvt_float_to_fp8(am * g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
-    float sf = e4m3_f((uint8_t) sf8);
-    float mul = sf > 0.f ? (g / sf) : 0.f;
-    uint32_t w0 = 0u, w1 = 0u;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) w0 |= quant_e2m1(f[i] * mul) << (4 * i);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) w1 |= quant_e2m1(f[8 + i] * mul) << (4 * i);
+    uint32_t w0, w1;
+    uint8_t s8;
+    nvfp4_block(f, am, g, w0, w1, s8);
     *reinterpret_cast<uint2*>(codes + (int64_t) r * 256 + lane * 8) = make_uint2(w0, w1);
-    scales[(int64_t) r * 32 + lane] = (uint8_t) sf8;
+    scales[(int64_t) r * 32 + lane] = s8;
 }
 
 // ---- Dense Decode GEMVs ----
@@ -1085,15 +1139,17 @@ __global__ __launch_bounds__(256) void moe_up_tc_kernel(
     const int wm = warp & 3, wn = warp >> 2;
     const int j0_blk = blockIdx.x * 32;
     const int j0 = j0_blk + wn * 16;
-    const int mr0 = wm * 16 + g, mr1 = wm * 16 + g + 8;
+    // A fragment rows: this lane owns item rows mr0 (fragment row g) and mr1 (row g+8). Invalid rows use token 0 as a
+    // harmless stand-in address and are never loaded. Scale row: even t -> mr0, odd t -> mr1 (thread-id-a = 0 reads
+    // quad lanes 0/1; lanes 2/3 carry duplicates).
+    const int mr0 = wm * 16 + g, mr1 = mr0 + 8;
     const bool v0 = mr0 < it.n, v1 = mr1 < it.n;
     const int p0 = v0 ? prow[it.off + mr0] : 0, p1 = v1 ? prow[it.off + mr1] : 0;
     const int tok0 = p0 / TOPK, tok1 = p1 / TOPK;
-    const uint8_t* c0 = xc + (int64_t) tok0 * (H / 2);
-    const uint8_t* c1 = xc + (int64_t) tok1 * (H / 2);
-    const bool hi = (t & 1) != 0;
-    const bool vr = hi ? v1 : v0;
-    const uint8_t* sr = xs + (int64_t) (hi ? tok1 : tok0) * (H / 16);
+    const uint8_t* xc0 = xc + (int64_t) tok0 * (H / 2) + 4 * t;
+    const uint8_t* xc1 = xc + (int64_t) tok1 * (H / 2) + 4 * t;
+    const bool vs = (t & 1) ? v1 : v0;
+    const uint8_t* xsl = xs + (int64_t) ((t & 1) ? tok1 : tok0) * (H / 16);
 
     const int ld_col = tid >> 3, ld_w = tid & 7;
     const int64_t ld_row = (int64_t) it.e * I_MOE + j0_blk + ld_col;
@@ -1115,12 +1171,18 @@ __global__ __launch_bounds__(256) void moe_up_tc_kernel(
         __syncthreads();
         if (wm * 16 < it.n)
         {
-            uint32_t a[4];
-            a[0] = v0 ? __ldg(reinterpret_cast<const uint32_t*>(c0 + kg * 32 + 4 * t)) : 0u;
-            a[1] = v1 ? __ldg(reinterpret_cast<const uint32_t*>(c1 + kg * 32 + 4 * t)) : 0u;
-            a[2] = v0 ? __ldg(reinterpret_cast<const uint32_t*>(c0 + kg * 32 + 16 + 4 * t)) : 0u;
-            a[3] = v1 ? __ldg(reinterpret_cast<const uint32_t*>(c1 + kg * 32 + 16 + 4 * t)) : 0u;
-            uint32_t sa = vr ? __ldg(reinterpret_cast<const uint32_t*>(sr + kg * 4)) : 0u;
+            uint32_t a[4] = {0u, 0u, 0u, 0u}, sa = 0u;
+            if (v0)
+            {
+                a[0] = __ldg(reinterpret_cast<const uint32_t*>(xc0 + kg * 32));
+                a[2] = __ldg(reinterpret_cast<const uint32_t*>(xc0 + kg * 32 + 16));
+            }
+            if (v1)
+            {
+                a[1] = __ldg(reinterpret_cast<const uint32_t*>(xc1 + kg * 32));
+                a[3] = __ldg(reinterpret_cast<const uint32_t*>(xc1 + kg * 32 + 16));
+            }
+            if (vs) sa = __ldg(reinterpret_cast<const uint32_t*>(xsl + kg * 4));
             int cA = wn * 16 + g, cB = cA + 8;
             mma_fp4(ag0, a, sw1[cA][t], sw1[cA][t + 4], sa, ss1[cA]);
             mma_fp4(ag1, a, sw1[cB][t], sw1[cB][t + 4], sa, ss1[cB]);
@@ -1167,14 +1229,15 @@ __global__ __launch_bounds__(256) void moe_down_tc_kernel(
     const int wm = warp & 3, wn = warp >> 2;
     const int c0_blk = blockIdx.x * 64;
     const int c0_col = c0_blk + wn * 32;
-    const int mr0 = wm * 16 + g, mr1 = wm * 16 + g + 8;
+    // A fragment rows mr0 / mr1 (fragment rows g / g+8) = pair rows r0 / r1 of hc/hs/hrs/pout. Invalid rows use
+    // row 0 as a harmless stand-in address and are never loaded. Scale row: even t -> mr0, odd t -> mr1.
+    const int mr0 = wm * 16 + g, mr1 = mr0 + 8;
     const bool v0 = mr0 < it.n, v1 = mr1 < it.n;
     const int r0 = it.off + mr0, r1 = it.off + mr1;
-    const uint8_t* ac0 = hc + (int64_t) (v0 ? r0 : 0) * (I_MOE / 2);
-    const uint8_t* ac1 = hc + (int64_t) (v1 ? r1 : 0) * (I_MOE / 2);
-    const bool hi = (t & 1) != 0;
-    const bool vr = hi ? v1 : v0;
-    const uint8_t* sr = hs + (int64_t) (vr ? (hi ? r1 : r0) : 0) * (I_MOE / 16);
+    const uint8_t* hc0 = hc + (int64_t) (v0 ? r0 : 0) * (I_MOE / 2) + 4 * t;
+    const uint8_t* hc1 = hc + (int64_t) (v1 ? r1 : 0) * (I_MOE / 2) + 4 * t;
+    const bool vs = (t & 1) ? v1 : v0;
+    const uint8_t* hsl = hs + (int64_t) (vs ? ((t & 1) ? r1 : r0) : 0) * (I_MOE / 16);
 
     const int ld_col0 = tid >> 3, ld_w = tid & 7;
     const int64_t ld_row0 = (int64_t) it.e * H + c0_blk + ld_col0;
@@ -1197,12 +1260,18 @@ __global__ __launch_bounds__(256) void moe_down_tc_kernel(
         __syncthreads();
         if (wm * 16 < it.n)
         {
-            uint32_t a[4];
-            a[0] = v0 ? __ldg(reinterpret_cast<const uint32_t*>(ac0 + kg * 32 + 4 * t)) : 0u;
-            a[1] = v1 ? __ldg(reinterpret_cast<const uint32_t*>(ac1 + kg * 32 + 4 * t)) : 0u;
-            a[2] = v0 ? __ldg(reinterpret_cast<const uint32_t*>(ac0 + kg * 32 + 16 + 4 * t)) : 0u;
-            a[3] = v1 ? __ldg(reinterpret_cast<const uint32_t*>(ac1 + kg * 32 + 16 + 4 * t)) : 0u;
-            uint32_t sa = vr ? __ldg(reinterpret_cast<const uint32_t*>(sr + kg * 4)) : 0u;
+            uint32_t a[4] = {0u, 0u, 0u, 0u}, sa = 0u;
+            if (v0)
+            {
+                a[0] = __ldg(reinterpret_cast<const uint32_t*>(hc0 + kg * 32));
+                a[2] = __ldg(reinterpret_cast<const uint32_t*>(hc0 + kg * 32 + 16));
+            }
+            if (v1)
+            {
+                a[1] = __ldg(reinterpret_cast<const uint32_t*>(hc1 + kg * 32));
+                a[3] = __ldg(reinterpret_cast<const uint32_t*>(hc1 + kg * 32 + 16));
+            }
+            if (vs) sa = __ldg(reinterpret_cast<const uint32_t*>(hsl + kg * 4));
             #pragma unroll
             for (int j = 0; j < 4; ++j)
             {
