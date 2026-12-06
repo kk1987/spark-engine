@@ -50,21 +50,24 @@ fn env_i64(key: &str, default: i64) -> i64 {
         .map_or(default, |v| v.trim().parse().unwrap_or_else(|_| panic!("qwen4: {key}={v:?} is not an integer")))
 }
 
-/// QWEN4_PREFILL_CHUNK: rows of one layer-major prefill sub-chunk (default 2048, > 0, a multiple of 4).
+/// QWEN4_PREFILL_CHUNK: rows of one layer-major prefill sub-chunk (attention / GDN / dense projections; default 4096,
+/// > 0, a multiple of 4).
 pub fn prefill_chunk() -> i64 {
     static V: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        let v = env_i64("QWEN4_PREFILL_CHUNK", 2048);
+        let v = env_i64("QWEN4_PREFILL_CHUNK", 4096);
         assert!(v > 0 && v % 4 == 0, "qwen4: QWEN4_PREFILL_CHUNK={v} must be > 0 and a multiple of 4");
         v
     })
 }
 
-/// QWEN4_PREFILL_MACRO: prompt tokens per prefill macro chunk (embedding / PLE gather / MoE batch; default 2048, >= 1).
+/// QWEN4_PREFILL_MACRO: prompt tokens per prefill macro chunk (embedding / PLE gather / MoE batch; default 8192, >= 1).
+/// Every macro chunk streams all 40 x 256 experts once, so larger chunks amortise that sweep: 8192 / 4096 prefills
+/// 13-14% faster than 2048 / 2048 at 2K-64K and 7-8% at 131K-250K, for ~0.5 GB more peak activations.
 pub fn prefill_macro() -> i64 {
     static V: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        let v = env_i64("QWEN4_PREFILL_MACRO", 2048);
+        let v = env_i64("QWEN4_PREFILL_MACRO", 8192);
         assert!(v >= 1, "qwen4: QWEN4_PREFILL_MACRO={v} must be >= 1");
         v
     })

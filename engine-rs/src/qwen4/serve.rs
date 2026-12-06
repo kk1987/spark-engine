@@ -5,7 +5,7 @@
 //! One sequence at a time: requests queue and run in arrival order, each decoding with the CUDA-graph DFlash2 speculative
 //! round (QWEN4_DFLASH_K drafts) and exact temperature / top_k / top_p sampling (spec.rs). The prompt is prefilled in
 //! pieces of PIECE_TOKENS with the request lines drained in between, so cancel / stats / shutdown are answered within about
-//! a second of a long prefill.
+//! two seconds of a long prefill.
 //! Stores (QWEN4_SERVE_STORES, 1..4, QWEN4_KV_TOKENS / stores positions each) keep their committed history and a prompt
 //! checkpoint at the prompt's last <|im_start|> (QWEN4_SERVE_CKPT=0: off; prompts with at least QWEN4_SERVE_CKPT_MIN,
 //! default 256, tokens before it), so the next turn of a multi-turn agent only prefills what is new (the recurrent GDN
@@ -26,8 +26,8 @@ use tch::{Device, Tensor};
 
 const IM_START: i64 = 248045;
 /// Prompt tokens prefilled between two drains of the request lines (rounded to whole QWEN4_PREFILL_MACRO chunks, so a
-/// pieced prefill runs the same chunks as one call): ~1 s at ~4000 tok/s.
-const PIECE_TOKENS: i64 = 4096;
+/// pieced prefill runs the same chunks as one call): ~2 s at ~4500 tok/s.
+const PIECE_TOKENS: i64 = 8192;
 
 fn env_i64(k: &str, d: i64) -> i64 {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
