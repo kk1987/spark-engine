@@ -103,70 +103,6 @@ __global__ void mix2_kernel(const float* __restrict__ g, const float* __restrict
 }
 
 // ---- prefill rows (bf16 matmul operands, vectorized float4 + uint2 BF16x4, zero re-read of X!) ----
-__global__ __launch_bounds__(256) void norm_bf16_kernel(const float* __restrict__ X, const float* __restrict__ w1,
-                                                        __nv_bfloat16* __restrict__ n, float* __restrict__ scale)
-{
-    __shared__ float red[8];
-    const int rs = blockIdx.x, s = rs % H, tid = threadIdx.x;
-    const float4* x4 = reinterpret_cast<const float4*>(X + (int64_t) rs * D);
-    const float4* w4 = reinterpret_cast<const float4*>(w1 + s * D);
-    uint2* n4 = reinterpret_cast<uint2*>(n + (int64_t) rs * D);
-    const float4 a = x4[tid], b = x4[tid + 256];
-    float ss = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w
-             + b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
-    #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
-    if ((tid & 31) == 0) red[tid >> 5] = ss;
-    __syncthreads();
-    float t = 0.f;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) t += red[i];
-    const float sc = rsqrtf(t / D + 1e-6f);
-    if (tid == 0 && scale) scale[rs] = sc;
-    const float4 wa = w4[tid], wb = w4[tid + 256];
-    __nv_bfloat162 a01 = __floats2bfloat162_rn(a.x * sc * wa.x, a.y * sc * wa.y);
-    __nv_bfloat162 a23 = __floats2bfloat162_rn(a.z * sc * wa.z, a.w * sc * wa.w);
-    __nv_bfloat162 b01 = __floats2bfloat162_rn(b.x * sc * wb.x, b.y * sc * wb.y);
-    __nv_bfloat162 b23 = __floats2bfloat162_rn(b.z * sc * wb.z, b.w * sc * wb.w);
-    n4[tid]       = make_uint2(*reinterpret_cast<uint32_t*>(&a01), *reinterpret_cast<uint32_t*>(&a23));
-    n4[tid + 256] = make_uint2(*reinterpret_cast<uint32_t*>(&b01), *reinterpret_cast<uint32_t*>(&b23));
-}
-
-__global__ __launch_bounds__(256) void apply_norm_bf16_kernel(float* __restrict__ X, const float* __restrict__ post, const float* __restrict__ y,
-                                                              const float* __restrict__ w1, __nv_bfloat16* __restrict__ n, float* __restrict__ scale)
-{
-    __shared__ float red[8];
-    const int rs = blockIdx.x, r = rs / H, s = rs % H, tid = threadIdx.x;
-    float4* x4 = reinterpret_cast<float4*>(X + (int64_t) rs * D);
-    const float4* y4 = reinterpret_cast<const float4*>(y + (int64_t) r * D);
-    const float4* w4 = reinterpret_cast<const float4*>(w1 + s * D);
-    uint2* n4 = reinterpret_cast<uint2*>(n + (int64_t) rs * D);
-    const float p = post[r * H + s];
-    float4 a = x4[tid], b = x4[tid + 256];
-    const float4 ya = y4[tid], yb = y4[tid + 256];
-    a.x += p * ya.x; a.y += p * ya.y; a.z += p * ya.z; a.w += p * ya.w;
-    b.x += p * yb.x; b.y += p * yb.y; b.z += p * yb.z; b.w += p * yb.w;
-    x4[tid] = a; x4[tid + 256] = b;
-    float ss = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w
-             + b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
-    #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
-    if ((tid & 31) == 0) red[tid >> 5] = ss;
-    __syncthreads();
-    float t = 0.f;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) t += red[i];
-    const float sc = rsqrtf(t / D + 1e-6f);
-    if (tid == 0 && scale) scale[rs] = sc;
-    const float4 wa = w4[tid], wb = w4[tid + 256];
-    __nv_bfloat162 a01 = __floats2bfloat162_rn(a.x * sc * wa.x, a.y * sc * wa.y);
-    __nv_bfloat162 a23 = __floats2bfloat162_rn(a.z * sc * wa.z, a.w * sc * wa.w);
-    __nv_bfloat162 b01 = __floats2bfloat162_rn(b.x * sc * wb.x, b.y * sc * wb.y);
-    __nv_bfloat162 b23 = __floats2bfloat162_rn(b.z * sc * wb.z, b.w * sc * wb.w);
-    n4[tid]       = make_uint2(*reinterpret_cast<uint32_t*>(&a01), *reinterpret_cast<uint32_t*>(&a23));
-    n4[tid + 256] = make_uint2(*reinterpret_cast<uint32_t*>(&b01), *reinterpret_cast<uint32_t*>(&b23));
-}
-
 __global__ void mid2_bf16_kernel(const __nv_bfloat16* __restrict__ d, int ldd, __nv_bfloat16* __restrict__ t, float* __restrict__ post, int R, int inject)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -429,31 +365,9 @@ int qwen4_hc_mix2(const void* g, const void* n, void* mixed, int R, cudaStream_t
     return (int) cudaGetLastError();
 }
 
-int qwen4_hc_norm_bf16(const void* X, int R, const void* w1, void* n, void* scale, cudaStream_t st)
-{
-    q4hc::norm_bf16_kernel<<<R * q4hc::H, 256, 0, st>>>((const float*) X, (const float*) w1, (__nv_bfloat16*) n, (float*) scale);
-    return (int) cudaGetLastError();
-}
-
-int qwen4_hc_apply_norm_bf16(void* X, const void* post, const void* y, const void* w1, void* n, void* scale, int R, cudaStream_t st)
-{
-    q4hc::apply_norm_bf16_kernel<<<R * q4hc::H, 256, 0, st>>>((float*) X, (const float*) post, (const float*) y,
-                                                              (const float*) w1, (__nv_bfloat16*) n, (float*) scale);
-    return (int) cudaGetLastError();
-}
-
 int qwen4_hc_mid2_bf16(const void* d, int ldd, void* t, void* post, int R, int inject, cudaStream_t st)
 {
     q4hc::mid2_bf16_kernel<<<(R * q4hc::NO + 255) / 256, 256, 0, st>>>((const __nv_bfloat16*) d, ldd, (__nv_bfloat16*) t, (float*) post, R, inject);
-    return (int) cudaGetLastError();
-}
-
-int qwen4_hc_upmix_bf16(const void* t, const void* up, const void* nh, const void* /*scale*/, const void* /*w1*/, void* mixed, int R, cudaStream_t st)
-{
-    static bool attr = false;
-    if (!attr) { cudaFuncSetAttribute(q4hc::upmix_bf16_kernel<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q4hc::UM_SMEM); attr = true; }
-    q4hc::upmix_bf16_kernel<float><<<dim3(q4hc::D / q4hc::UM_BI, (R + q4hc::UM_BM - 1) / q4hc::UM_BM), 256, q4hc::UM_SMEM, st>>>(
-        (const __nv_bfloat16*) t, (const __nv_bfloat16*) up, (const __nv_bfloat16*) nh, (float*) mixed, R);
     return (int) cudaGetLastError();
 }
 

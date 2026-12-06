@@ -263,7 +263,7 @@ pub fn serve(dir: &Path, socket: &Path) {
     } else {
         None
     };
-    let eff_k = if df.is_some() { k } else { 0 };
+    let eff_k = df.as_ref().map_or(0, |d| k.min(d.block_size - 1));
     let pool = m.new_kv_pool(total_kv);
 
     // Build stores and capture CUDA graphs

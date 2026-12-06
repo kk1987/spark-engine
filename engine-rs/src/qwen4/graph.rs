@@ -9,25 +9,9 @@ use tch::{Device, Kind, Tensor};
 fn dev() -> Device { Device::Cuda(0) }
 fn put(dst: &Tensor, src: &Tensor) { dst.shallow_clone().copy_(src); }
 
-fn capture_shared<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) {
-    extern "C" { fn rs_graph_begin_pool(key: i64) -> i32; }
-    fn cap<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) {
-        tch::Cuda::synchronize(0);
-        assert_eq!(unsafe { rs_graph_begin_pool(2) }, 0, "qwen4 graph begin");
-        let out = f();
-        graph::end().expect("qwen4 graph end");
-        (graph::Owned::take(), out)
-    }
-    std::env::set_var("GLM53_GRAPH_SHARED_WS", "1");
-    static KEEPER: std::sync::Once = std::sync::Once::new();
-    KEEPER.call_once(|| {
-        let t = Tensor::zeros([1], (Kind::Float, dev()));
-        let (g, ()) = cap(|| { let _ = t.shallow_clone().fill_(1.0); });
-        std::mem::forget(g);
-        std::mem::forget(t);
-    });
-    cap(f)
-}
+/// Capture into qwen4's shared graph pool (key 2): a store's graphs replay one after another, and every tensor one graph
+/// leaves for another (logits, taps, pending verify rows) is owned by `Q4Decoder` or the store.
+fn capture_shared<T>(f: impl FnOnce() -> T) -> (graph::Owned, T) { crate::qwen::graph::capture_in_pool(2, f) }
 
 /// CUDA-graph decoder for one sequence store (`seq` + optional `df_st`).
 pub struct Q4Decoder {
@@ -49,6 +33,7 @@ pub struct Q4Decoder {
     df_anchor: Option<Tensor>,   // [1] I64
     df_pos: Option<Tensor>,      // [1] I32
     df_out: Option<Tensor>,      // [k] I64
+    _pend_keep: Vec<Tensor>,     // verify -> commit pending rows (qkv, y, ab per GDN layer, PLE norm), allocated in the pool
 }
 
 impl Q4Decoder {
@@ -62,19 +47,19 @@ impl Q4Decoder {
 
         if k == 0 {
             let (verify_g, logits) = capture_shared(|| {
-                m.step_dev(seq, &ids_buf, &ple_buf, &pos_buf, true, None)
+                m.step_dev(seq, &ids_buf, &ple_buf, &pos_buf, true, None, false)
             });
             return Q4Decoder {
                 k: 0, verify_g, ids_buf, pos_buf, ple_buf, logits, _taps_buf: None,
                 commit_g: None, nd_buf: None, absorb_gs: vec![], propose_g: None,
-                _df_blk_ids: None, df_anchor: None, df_pos: None, df_out: None,
+                _df_blk_ids: None, df_anchor: None, df_pos: None, df_out: None, _pend_keep: vec![],
             };
         }
 
         let (df, df_st) = df.expect("k >= 1 requires DFlash2");
         let taps_buf = Tensor::zeros([5, r, D], (Kind::Float, dev()));
         let (verify_g, logits) = capture_shared(|| {
-            m.step_dev(seq, &ids_buf, &ple_buf, &pos_buf, false, Some(&taps_buf))
+            m.step_dev(seq, &ids_buf, &ple_buf, &pos_buf, false, Some(&taps_buf), false)
         });
 
         let nd_buf = Tensor::from_slice(&[1i32]).to_device(dev());
@@ -99,6 +84,9 @@ impl Q4Decoder {
             df.propose_dev(m, df_st, &df_blk_ids, &df_anchor, &df_pos, k)
         });
 
+        // The commit graph reads the verify graph's pending rows: own them here, or reset() would free them back into the
+        // pool for later captures (another store's graphs) while both graphs still address them.
+        let _pend_keep = m.take_pending(seq);
         // Reset seq & df_st mutated by capture dry-run
         m.reset(seq);
         df_st.reset();
@@ -107,13 +95,14 @@ impl Q4Decoder {
             k, verify_g, ids_buf, pos_buf, ple_buf, logits, _taps_buf: Some(taps_buf),
             commit_g: Some(commit_g), nd_buf: Some(nd_buf), absorb_gs,
             propose_g: Some(propose_g), _df_blk_ids: Some(df_blk_ids),
-            df_anchor: Some(df_anchor), df_pos: Some(df_pos), df_out: Some(df_out),
+            df_anchor: Some(df_anchor), df_pos: Some(df_pos), df_out: Some(df_out), _pend_keep,
         }
     }
 
     /// Run one no-spec decode step (`k == 0`) for token `tok`.
     pub fn step_nospec(&self, m: &Model, seq: &mut Seq, tok: i64, params: SampleParams) -> i64 {
         assert_eq!(self.k, 0);
+        assert!(seq.pos < seq.cap, "qwen4: KV overflow: decode at {} in a store of {}", seq.pos, seq.cap);
         let ple_host = m.ple.pack_for_seq(seq, &[tok]);
         put(&self.ids_buf, &Tensor::from_slice(&[tok]).to_device(dev()));
         put(&self.pos_buf, &Tensor::from_slice(&[seq.pos as i32]).to_device(dev()));
@@ -149,7 +138,10 @@ impl Q4Decoder {
         inp.push(anchor);
         inp.extend_from_slice(drafts);
 
-        let prof = std::env::var("QWEN4_PROFILE").as_deref() == Ok("1");
+        // the verify graph writes the KV rows of all k + 1 inputs
+        assert!(seq.pos + (k as i64) < seq.cap, "qwen4: KV overflow: verify {} rows at {} in a store of {}", k + 1, seq.pos, seq.cap);
+        static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *PROF.get_or_init(|| std::env::var("QWEN4_PROFILE").as_deref() == Ok("1"));
         let t0 = std::time::Instant::now();
         let ple_host = m.ple.pack_for_seq(seq, &inp);
         let t1 = if prof { tch::Cuda::synchronize(0); std::time::Instant::now() } else { t0 };
@@ -203,6 +195,8 @@ pub fn cli_spec(model_dir: &Path, dflash_arg: &str, ids_csv: &str, max_new: usiz
     };
     let m = Model::load(model_dir);
     let df = (k > 0 && dflash_arg != "none").then(|| DFlash::load(Path::new(dflash_arg), model_dir));
+    // like qwen4-serve: no drafter means plain decode, and a round drafts at most block_size - 1 tokens
+    let k = df.as_ref().map_or(0, |d| k.min(d.block_size - 1));
     let kv_cap = (((prompt.len() + max_new + 1024).max(16384) + 3) / 4 * 4) as i64;
     let pool = m.new_kv_pool(kv_cap);
     let mut seq = m.new_seq_in(&pool, 0, kv_cap);

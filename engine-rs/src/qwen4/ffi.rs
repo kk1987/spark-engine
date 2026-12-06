@@ -13,10 +13,7 @@ extern "C" {
     fn qwen4_hc_apply_norm(x: *mut c_void, post: *const c_void, y: *const c_void, w1: *const c_void, n: *mut c_void, r: i32, st: St) -> i32;
     fn qwen4_hc_mid2(d: *const c_void, ldd: i32, t: *mut c_void, post: *mut c_void, r: i32, inject: i32, st: St) -> i32;
     fn qwen4_hc_mix2(g: *const c_void, n: *const c_void, mixed: *mut c_void, r: i32, st: St) -> i32;
-    fn qwen4_hc_norm_bf16(x: *const c_void, r: i32, w1: *const c_void, n: *mut c_void, scale: *mut c_void, st: St) -> i32;
-    fn qwen4_hc_apply_norm_bf16(x: *mut c_void, post: *const c_void, y: *const c_void, w1: *const c_void, n: *mut c_void, scale: *mut c_void, r: i32, st: St) -> i32;
     fn qwen4_hc_mid2_bf16(d: *const c_void, ldd: i32, t: *mut c_void, post: *mut c_void, r: i32, inject: i32, st: St) -> i32;
-    fn qwen4_hc_upmix_bf16(t: *const c_void, up: *const c_void, x: *const c_void, scale: *const c_void, w1: *const c_void, mixed: *mut c_void, r: i32, st: St) -> i32;
     fn qwen4_hc_upmix_bf16_outbf16(t: *const c_void, up: *const c_void, nh: *const c_void, mixed: *mut c_void, r: i32, st: St) -> i32;
     fn qwen4_hc_apply_xbf16_yf32(x: *mut c_void, post: *const c_void, y: *const c_void, r: i32, st: St) -> i32;
     fn qwen4_hc_norm_bf16_xbf16(x: *const c_void, r: i32, w1: *const c_void, n: *mut c_void, st: St) -> i32;
@@ -158,17 +155,8 @@ pub fn hc_mid2(d: &Tensor, t: &Tensor, post: Option<&Tensor>, r: i64, inject: bo
 pub fn hc_mix2(g: &Tensor, n: &Tensor, mixed: &Tensor, r: i64) {
     ok(unsafe { qwen4_hc_mix2(p(g), p(n), p(mixed), r as i32, st()) }, "hc_mix2");
 }
-pub fn hc_norm_bf16(x: &Tensor, r: i64, w1: &Tensor, n: &Tensor, scale: &Tensor) {
-    ok(unsafe { qwen4_hc_norm_bf16(p(x), r as i32, p(w1), p(n), p(scale), st()) }, "hc_norm_bf16");
-}
-pub fn hc_apply_norm_bf16(x: &Tensor, post: &Tensor, y: &Tensor, w1: &Tensor, n: &Tensor, scale: &Tensor, r: i64) {
-    ok(unsafe { qwen4_hc_apply_norm_bf16(p(x), p(post), p(y), p(w1), p(n), p(scale), r as i32, st()) }, "hc_apply_norm_bf16");
-}
 pub fn hc_mid2_bf16(d: &Tensor, t: &Tensor, post: Option<&Tensor>, r: i64, inject: bool) {
     ok(unsafe { qwen4_hc_mid2_bf16(p(d), d.stride()[0] as i32, p(t), opt(post), r as i32, inject as i32, st()) }, "hc_mid2_bf16");
-}
-pub fn hc_upmix_bf16(t: &Tensor, up: &Tensor, x: &Tensor, scale: &Tensor, w1: &Tensor, mixed: &Tensor, r: i64) {
-    ok(unsafe { qwen4_hc_upmix_bf16(p(t), p(up), p(x), p(scale), p(w1), p(mixed), r as i32, st()) }, "hc_upmix_bf16");
 }
 pub fn hc_upmix_bf16_outbf16(t: &Tensor, up: &Tensor, nh: &Tensor, mixed: &Tensor, r: i64) {
     ok(unsafe { qwen4_hc_upmix_bf16_outbf16(p(t), p(up), p(nh), p(mixed), r as i32, st()) }, "hc_upmix_bf16_outbf16");

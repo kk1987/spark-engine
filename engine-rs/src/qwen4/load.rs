@@ -1,4 +1,7 @@
 //! Checkpoint access for Qwen4-35B-A3B (ModelOpt NVFP4 / compressed-tensors NVFP4 safetensors + 128-shard FP8 PLE + DFlash2).
+//! Derived from qwen/load.rs; it differs where these checkpoints do: a single model.safetensors without an index (the
+//! DFlash2 drafter), F8_E4M3 tensors (expert scales, PLE table), every tensor copied out of the mmap before the H2D copy
+//! (a direct mmap -> CUDA copy hits the GB10 page-fault cliff), and the PLE table kept mmap'd for host-side row gathers.
 use memmap2::Mmap;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -21,7 +24,6 @@ pub struct Checkpoint {
     names: Vec<String>,
     pub tensors: HashMap<String, TensorRef>,
     pub dev: Device,
-    cache: std::cell::RefCell<HashMap<String, Tensor>>,
 }
 
 fn header(path: &Path) -> (usize, serde_json::Map<String, Value>) {
@@ -66,7 +68,6 @@ impl Checkpoint {
         };
         let mut ck = Checkpoint {
             dir: dir.into(), cfg, maps: vec![], names: vec![], tensors: HashMap::new(), dev,
-            cache: Default::default(),
         };
         for (fi, name) in files.iter().enumerate() {
             let path = dir.join(name);
@@ -115,12 +116,7 @@ impl Checkpoint {
         if dev == Device::Cpu { cpu } else { cpu.to_device(dev) }
     }
 
-    pub fn get(&self, k: &str) -> Tensor {
-        if let Some(t) = self.cache.borrow_mut().remove(k) { return t; }
-        self.get_on(k, self.dev)
-    }
-
-    pub fn clear_cache(&self) { self.cache.borrow_mut().clear(); }
+    pub fn get(&self, k: &str) -> Tensor { self.get_on(k, self.dev) }
 
     /// Multi-shard FP8 PLE table (`<pre>shard_0.weight` .. `<pre>shard_{N-1}.weight`), kept mmap'd with MADV_RANDOM.
     /// Returns (shards: Vec<(ptr, rows, cols)>, file_indices_kept).

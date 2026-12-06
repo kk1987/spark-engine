@@ -93,6 +93,8 @@ fn main() {
         Some("qwen4-serve") => qwen4::serve::serve(Path::new(&args[2]), Path::new(&args[3])),
         Some("qwen4-gen") => qwen4::model::cli_gen(Path::new(&args[2]), &args[3],
             args.get(4).and_then(|s| s.parse().ok()).unwrap_or(64)),
+        Some("qwen4-kl") => qwen4::model::cli_kl(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
+            args.get(5).and_then(|s| s.parse().ok()).unwrap_or(384)),
         Some("qwen4-spec") => qwen4::graph::cli_spec(Path::new(&args[2]), &args[3], &args[4],
             args.get(5).and_then(|s| s.parse().ok()).unwrap_or(256),
             args.get(6).and_then(|s| s.parse().ok()).unwrap_or(3),

@@ -2,7 +2,7 @@
 //! 5-layer causal sliding-window (2048) Qwen3 with dynamic grouped conv (G=128, GS=16, K=2) and candidate selector lattice (R=256, K=16).
 use super::ffi;
 use super::load::Checkpoint;
-use super::model::{DenseLin, Model, D};
+use super::model::{DenseLin, Model, Prec, D, TAP_LAYERS};
 use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
@@ -77,7 +77,7 @@ pub struct DFlash {
     sel_succ: Tensor,      // [248320, 256] BF16
     draft_head: DenseLin,  // [248320, 2048] NVFP4 (full vocab, 286 MB -> 1.1 ms)
     pub mask_id: i64,
-    #[allow(dead_code)]
+    /// Draft block (anchor + mask slots): a round proposes at most `block_size - 1` tokens.
     pub block_size: usize,
 }
 
@@ -89,12 +89,24 @@ impl DFlash {
         let dcfg = &ck.cfg["dflash_config"];
         let mask_id = dcfg["mask_token_id"].as_i64().unwrap_or(248077);
         let block_size = dcfg["block_size"].as_u64().unwrap_or(8) as usize;
+        // the drafter reads the taps of fixed target layers and the kernels hardcode its geometry: refuse another one
+        let taps: Vec<usize> = dcfg["target_layer_ids"].as_array().expect("dflash_config.target_layer_ids").iter()
+            .map(|v| v.as_u64().expect("target_layer_ids") as usize + 1).collect();
+        assert_eq!(taps, TAP_LAYERS, "qwen4: DFlash2 target_layer_ids + 1 = {taps:?}, the engine taps {TAP_LAYERS:?}");
+        for (cfg, key, want) in [(&ck.cfg, "num_hidden_layers", DF_LAYERS as i64), (&ck.cfg, "num_attention_heads", DF_HQ),
+                                 (&ck.cfg, "num_key_value_heads", DF_HK), (&ck.cfg, "head_dim", DF_HD), (&ck.cfg, "hidden_size", D),
+                                 (&ck.cfg, "sliding_window", DF_WIN), (dcfg, "conv_kernel_size", 2), (dcfg, "conv_group_size", 16),
+                                 (dcfg, "selector_rank", 256), (dcfg, "selector_top_k", DF_SEL_K)] {
+            assert_eq!(cfg[key].as_i64(), Some(want), "qwen4: DFlash2 config {key} = {}, the engine is built for {want}", cfg[key]);
+        }
+        assert!(block_size >= 2, "qwen4: DFlash2 block_size {block_size} < 2");
         let use_fp4 = std::env::var("QWEN4_DFLASH_FP4").as_deref() != Ok("0");
+        let fp4 = if use_fp4 { Prec::Nvfp4 } else { Prec::Fp8 };
 
-        let fc = DenseLin::from_bf16(ck.get("fc.weight"), false, true);
+        let fc = DenseLin::from_bf16(ck.get("fc.weight"), Prec::Fp8, true);
         let hidden_norm = ck.get("hidden_norm.weight").to_kind(Kind::BFloat16).contiguous();
         let final_norm = ck.get("norm.weight").to_kind(Kind::BFloat16).contiguous();
-        let sel_hidden = DenseLin::from_bf16(ck.get("candidate_selector.hidden_projection.weight"), false, false);
+        let sel_hidden = DenseLin::from_bf16(ck.get("candidate_selector.hidden_projection.weight"), Prec::Fp8, false);
         let sel_pred = ck.get("candidate_selector.predecessor_codebook").to_kind(Kind::BFloat16).contiguous();
         let sel_succ = ck.get("candidate_selector.successor_codebook").to_kind(Kind::BFloat16).contiguous();
 
@@ -102,7 +114,7 @@ impl DFlash {
         for l in 0..DF_LAYERS {
             let p = format!("layers.{l}");
             let bf = |k: &str| ck.get(&format!("{p}.{k}")).to_kind(Kind::BFloat16).contiguous();
-            let dl = |k: &str, fp4: bool, keep_bf: bool| DenseLin::from_bf16(ck.get(&format!("{p}.{k}")), fp4, keep_bf);
+            let dl = |k: &str, prec: Prec, keep_bf: bool| DenseLin::from_bf16(ck.get(&format!("{p}.{k}")), prec, keep_bf);
             layers.push(DfLayer {
                 in_norm: bf("input_layernorm.weight"),
                 post_norm: bf("post_attention_layernorm.weight"),
@@ -110,26 +122,26 @@ impl DFlash {
                 k_norm: bf("self_attn.k_norm.weight"),
                 attn_conv: DfConv {
                     base: bf("attention_conv.base_kernel"),
-                    proj: dl("attention_conv.kernel_projection.weight", false, false),
+                    proj: dl("attention_conv.kernel_projection.weight", Prec::Fp8, false),
                 },
                 mlp_conv: DfConv {
                     base: bf("mlp_conv.base_kernel"),
-                    proj: dl("mlp_conv.kernel_projection.weight", false, false),
+                    proj: dl("mlp_conv.kernel_projection.weight", Prec::Fp8, false),
                 },
-                q: dl("self_attn.q_proj.weight", use_fp4, false),
-                k: dl("self_attn.k_proj.weight", false, true), // keep BF16 for prompt absorb (>64 rows)
-                v: dl("self_attn.v_proj.weight", false, true),
-                o: dl("self_attn.o_proj.weight", use_fp4, false),
-                gate: dl("mlp.gate_proj.weight", use_fp4, false),
-                up: dl("mlp.up_proj.weight", use_fp4, false),
-                down: dl("mlp.down_proj.weight", use_fp4, false),
+                q: dl("self_attn.q_proj.weight", fp4, false),
+                k: dl("self_attn.k_proj.weight", Prec::Fp8, true), // keep BF16 for prompt absorb (>64 rows)
+                v: dl("self_attn.v_proj.weight", Prec::Fp8, true),
+                o: dl("self_attn.o_proj.weight", fp4, false),
+                gate: dl("mlp.gate_proj.weight", fp4, false),
+                up: dl("mlp.up_proj.weight", fp4, false),
+                down: dl("mlp.down_proj.weight", fp4, false),
             });
         }
 
         // Load target's lm_head and quantize to NVFP4 for blazing-fast full-vocab drafting (286 MB -> ~1.1 ms)
         let tck = Checkpoint::open(target_dir, dev);
         let lm_w = tck.get("lm_head.weight").to_kind(Kind::BFloat16).contiguous();
-        let draft_head = DenseLin::from_bf16(lm_w, use_fp4, false);
+        let draft_head = DenseLin::from_bf16(lm_w, fp4, false);
         drop(tck);
 
         tch::Cuda::synchronize(0);
@@ -169,6 +181,7 @@ impl DFlash {
         pos0_dev: &Tensor,
         k: usize,
     ) -> Tensor {
+        assert!(k >= 1 && k < self.block_size, "qwen4: DFlash2 proposes 1..={} tokens, asked for {k}", self.block_size - 1);
         let n = (k + 1) as i64;
         blk_ids.narrow(0, 0, 1).copy_(anchor_dev);
         let mut x = m.embed.index_select(0, blk_ids).to_kind(Kind::Float).contiguous();
