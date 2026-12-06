@@ -1,20 +1,33 @@
-//! `qwen4-serve <model_dir> <socket>`: single-GPU serving loop for Qwen4-35B-A3B
-//! with CUDA-graph DFlash2 speculative decoding, exact temperature/top_k/top_p sampling,
-//! and fast in-GPU prompt checkpoints for multi-turn agent prefix reuse.
-use super::dflash::{DFlash, DfState};
+//! `qwen4-serve <model_dir> <socket>`: single-GPU serving loop for Qwen4-35B-A3B (the newline-JSON protocol of the GLM
+//! serve loop, so serve/qwen4_server.py reuses the OpenAI front end).
+//!   request  {"id","prompt_ids","max_new","stop_token_ids","temperature","top_p","top_k","seed"} | {"cancel":id} | {"id","stats":true}
+//!   replies  {"id","queued":true} | {"id","delta":[ids]} (each round) | {"id","done":true,"token_ids",...timings} | {"id","done":true,"error"}
+//! One sequence at a time: requests queue and run in arrival order, each decoding with the CUDA-graph DFlash2 speculative
+//! round (QWEN4_DFLASH_K drafts) and exact temperature / top_k / top_p sampling (spec.rs). The prompt is prefilled in
+//! pieces of PIECE_TOKENS with the request lines drained in between, so cancel / stats / shutdown are answered within about
+//! a second of a long prefill.
+//! Stores (QWEN4_SERVE_STORES, 1..4, QWEN4_KV_TOKENS / stores positions each) keep their committed history and a prompt
+//! checkpoint at the prompt's last <|im_start|> (QWEN4_SERVE_CKPT=0: off; prompts with at least QWEN4_SERVE_CKPT_MIN,
+//! default 256, tokens before it), so the next turn of a multi-turn agent only prefills what is new (the recurrent GDN
+//! state cannot rewind, so only exact prefixes reuse). A prompt no store holds a prefix of takes the least recently used.
+use super::dflash::{DFlash, DfState, DF_WIN};
 use super::graph::Q4Decoder;
-use super::model::{LayerState, Model, Seq, EOS, IM_END};
+use super::model::{prefill_macro, LayerState, Model, Seq, EOS, IM_END};
 use super::spec::{self, SampleParams};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 use tch::{Device, Tensor};
 
 const IM_START: i64 = 248045;
+/// Prompt tokens prefilled between two drains of the request lines (rounded to whole QWEN4_PREFILL_MACRO chunks, so a
+/// pieced prefill runs the same chunks as one call): ~1 s at ~4000 tok/s.
+const PIECE_TOKENS: i64 = 4096;
 
 fn env_i64(k: &str, d: i64) -> i64 {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
@@ -86,10 +99,138 @@ struct Req {
     t_queue: Instant,
 }
 
-struct Conn(std::sync::Arc<std::sync::Mutex<Option<UnixStream>>>);
-fn write_line(conn: &mut Conn, v: &Value) {
-    if let Some(s) = conn.0.lock().unwrap().as_mut() {
-        let _ = s.write_all(format!("{v}\n").as_bytes());
+/// The front end's connection. A new connection replaces it (a front-end restart keeps the engine and its stores); the
+/// requests of a replaced or closed connection are dropped.
+struct Conn(Arc<Mutex<Option<UnixStream>>>);
+impl Conn {
+    fn send(&self, v: &Value) {
+        if let Some(s) = self.0.lock().unwrap().as_mut() {
+            let _ = s.write_all(format!("{v}\n").as_bytes());
+        }
+    }
+}
+
+/// A request line, checked before it is queued: integer prompt ids inside the vocabulary (an id outside it would trip a
+/// device assert in the embedding gather and take the engine down), max_new >= 1, and prompt + max_new inside a store
+/// (`limit` = store capacity - 16: the draft block and the verify rows past the last token).
+fn parse_req(v: &Value, limit: i64, vocab: i64) -> Result<Req, String> {
+    let ints = |k: &str| -> Result<Vec<i64>, String> {
+        match &v[k] {
+            Value::Null => Ok(Vec::new()),
+            Value::Array(a) => a.iter().map(|x| x.as_i64().ok_or_else(|| format!("{k}: {x} is not an integer"))).collect(),
+            x => Err(format!("{k} must be a list of integers, got {x}")),
+        }
+    };
+    let prompt = ints("prompt_ids")?;
+    let max_new = match &v["max_new"] { Value::Null => 1024, x => x.as_u64().ok_or_else(|| format!("max_new must be a positive integer, got {x}"))? as usize };
+    if let Some(t) = prompt.iter().find(|&&t| t < 0 || t >= vocab) {
+        return Err(format!("prompt token id {t} is outside the vocabulary [0, {vocab})"));
+    }
+    if prompt.is_empty() || max_new == 0 || (prompt.len() + max_new) as i64 >= limit {
+        return Err(format!("invalid request: {} prompt tokens + {max_new} new must be >= 1 each and fit {limit} tokens", prompt.len()));
+    }
+    let mut stop_ids = ints("stop_token_ids")?;
+    for t in [EOS, IM_END] { if !stop_ids.contains(&t) { stop_ids.push(t); } }
+    let params = SampleParams {
+        temperature: v["temperature"].as_f64().unwrap_or(1.0) as f32,
+        top_p: v["top_p"].as_f64().unwrap_or(0.95) as f32,
+        top_k: v["top_k"].as_i64().unwrap_or(20),
+        seed: v["seed"].as_u64().unwrap_or(1),
+    };
+    Ok(Req { id: v["id"].clone(), prompt, max_new, stop_ids, params, t_queue: Instant::now() })
+}
+
+/// What a request line means for the running request.
+enum Ctl { Go, Cancel, Shutdown }
+
+/// The request side of the loop: the connection, the queue, and what the stats reply reports.
+struct Intake { conn: Conn, conn_gen: Arc<AtomicUsize>, queue: VecDeque<Req>, limit: i64, vocab: i64, total_kv: i64, n_stores: usize, eff_k: usize }
+
+impl Intake {
+    /// Handle one line from the front end, idle or while a request runs (`active`: its id and the positions its store
+    /// holds; `decoding`: past its prefill; `held`: the positions all stores hold).
+    fn handle(&mut self, line: &str, active: Option<(&Value, i64)>, decoding: bool, held: i64) -> Ctl {
+        let v: Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(e) => { self.conn.send(&json!({"done": true, "error": format!("bad json: {e}")})); return Ctl::Go; }
+        };
+        if v.get("shutdown").is_some() { return Ctl::Shutdown; }
+        // a new front end (or the current one gone): the queued and running requests have no client any more. A stale
+        // `disconnected` (the reader thread of a replaced connection) must not touch the new connection's requests.
+        let gone = v.get("connected").is_some()
+            || v.get("disconnected").and_then(|g| g.as_u64()) == Some(self.conn_gen.load(Ordering::SeqCst) as u64);
+        if gone {
+            if !self.queue.is_empty() || active.is_some() {
+                eprintln!("[qwen4-serve] front end reconnected/closed: dropped {} active, {} queued", active.is_some() as usize, self.queue.len());
+            }
+            self.queue.clear();
+            return if active.is_some() { Ctl::Cancel } else { Ctl::Go };
+        }
+        if v.get("disconnected").is_some() { return Ctl::Go; }
+        if let Some(c) = v.get("cancel") {
+            if active.is_some_and(|(id, _)| id == c) { return Ctl::Cancel; }
+            let conn = &self.conn;
+            self.queue.retain(|q| {
+                if &q.id != c { return true; }
+                conn.send(&json!({"id": c, "done": true, "cancelled": true, "token_ids": []}));
+                false
+            });
+            return Ctl::Go;
+        }
+        if v.get("stats").is_some() {
+            // the fields of the front end's /metrics (as GLM's engine reports them); KV in positions held
+            let n = active.is_some() as usize;
+            self.conn.send(&json!({"id": v["id"], "stats": {"running": n, "waiting": self.queue.len(), "decoding": (n == 1 && decoding) as usize,
+                "max_seqs": 1, "stores": self.n_stores, "max_stores": self.n_stores, "capacity": self.limit, "kv_pool_tokens": self.total_kv,
+                "kv_budget_tokens": self.total_kv, "kv_allocated_tokens": held, "kv_used_tokens": held,
+                "kv_active_tokens": active.map_or(0, |a| a.1), "batch": false, "dflash_k": self.eff_k}}));
+            return Ctl::Go;
+        }
+        match parse_req(&v, self.limit, self.vocab) {
+            Ok(r) => { self.conn.send(&json!({"id": r.id, "queued": true})); self.queue.push_back(r); }
+            Err(e) => self.conn.send(&json!({"id": v["id"], "done": true, "error": e})),
+        }
+        Ctl::Go
+    }
+
+    /// Handle the lines that arrived without waiting; `Go` unless one of them cancels the running request or shuts down.
+    fn drain(&mut self, rx: &mpsc::Receiver<String>, active: (&Value, i64), decoding: bool, held: i64) -> Ctl {
+        let mut out = Ctl::Go;
+        while let Ok(line) = rx.try_recv() {
+            match self.handle(&line, Some(active), decoding, held) {
+                Ctl::Go => {}
+                Ctl::Cancel => out = Ctl::Cancel,
+                Ctl::Shutdown => return Ctl::Shutdown,
+            }
+        }
+        out
+    }
+}
+
+/// Prefill `ids` on `seq` in pieces of whole prefill macro chunks (the chunks, and so the numerics, of one call), draining
+/// the request lines in between. Returns the last logits and the DFlash2 taps of the last `taps` tokens as one tensor (as
+/// one call returns them), or the `Ctl` that stopped it (the running request cancelled, or shutdown).
+#[allow(clippy::too_many_arguments)]
+fn prefill_pieces(m: &Model, seq: &mut Seq, ids: &[i64], taps: usize, intake: &mut Intake, rx: &mpsc::Receiver<String>,
+                  id: &Value, others: i64) -> Result<(Tensor, Option<Tensor>), Ctl> {
+    let mac = prefill_macro().max(1);
+    let piece = (mac * (PIECE_TOKENS / mac).max(1)) as usize;
+    let tap0 = ids.len() - taps.min(ids.len());
+    let mut parts: Vec<Tensor> = Vec::new();
+    let mut a = 0usize;
+    loop {
+        let e = (a + piece).min(ids.len());
+        let (logits, t) = m.prefill(seq, &ids[a..e], e.saturating_sub(tap0.max(a)));
+        parts.extend(t);
+        if e == ids.len() {
+            let t = if parts.len() > 1 { Some(Tensor::cat(&parts, 1)) } else { parts.pop() };
+            return Ok((logits, t));
+        }
+        a = e;
+        match intake.drain(rx, (id, seq.pos), false, others + seq.pos) {
+            Ctl::Go => {}
+            c => return Err(c),
+        }
     }
 }
 
@@ -113,7 +254,7 @@ pub fn serve(dir: &Path, socket: &Path) {
     let n_stores = env_i64("QWEN4_SERVE_STORES", 1).clamp(1, 4) as usize;
     let total_kv = (env_i64("QWEN4_KV_TOKENS", 262144) / 4).max(1024) * 4;
     let store_cap = (total_kv / n_stores as i64 / 4) * 4;
-    let ckpt_min = env_i64("QWEN4_CKPT_MIN", 256) as usize;
+    let ckpt_min = (std::env::var("QWEN4_SERVE_CKPT").as_deref() != Ok("0")).then(|| env_i64("QWEN4_SERVE_CKPT_MIN", 256).max(0) as usize);
 
     let t0 = Instant::now();
     let m = Model::load(dir);
@@ -154,22 +295,22 @@ pub fn serve(dir: &Path, socket: &Path) {
         stores.push(Store { seq, df_st, dec, ckpt: None, used: 0 });
     }
     tch::Cuda::synchronize(0);
-    eprintln!("[qwen4-serve] ready in {:.1}s (KV={} tokens, {} store(s) x {}, DFlash2 k={eff_k}) on {}",
-              t0.elapsed().as_secs_f64(), total_kv, n_stores, store_cap, socket.display());
 
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket).expect("bind socket");
+    // start-qwen4.sh waits for this line and passes max_len (prompt + output of one request) to the front end
+    eprintln!("[qwen4-serve] ready on {} in {:.1}s (KV={total_kv} tokens, {n_stores} store(s) x {store_cap}, DFlash2 k={eff_k}, max_len {})",
+              socket.display(), t0.elapsed().as_secs_f64(), store_cap - 17);
     let (tx, rx) = mpsc::channel::<String>();
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(None::<UnixStream>));
-    let mut conn = Conn(shared.clone());
-    let conn_gen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shared = Arc::new(Mutex::new(None::<UnixStream>));
+    let conn_gen = Arc::new(AtomicUsize::new(0));
     {
-        let gen = conn_gen.clone();
+        let (shared, gen) = (shared.clone(), conn_gen.clone());
         std::thread::spawn(move || {
             for s in listener.incoming() {
                 let Ok(s) = s else { continue };
                 let Ok(rd) = s.try_clone() else { continue };
-                let g = gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let g = gen.fetch_add(1, Ordering::SeqCst) + 1;
                 *shared.lock().unwrap() = Some(s);
                 if g > 1 { let _ = tx.send(format!("{{\"connected\":{g}}}")); }
                 let tx = tx.clone();
@@ -183,73 +324,23 @@ pub fn serve(dir: &Path, socket: &Path) {
         });
     }
 
-    let mut queue: VecDeque<Req> = VecDeque::new();
+    let vocab = m.embed.size()[0];
+    let mut intake = Intake { conn: Conn(shared), conn_gen, queue: VecDeque::new(), limit: store_cap - 16, vocab, total_kv, n_stores, eff_k };
     let mut tick: u64 = 0;
 
     loop {
-        // Drain incoming messages (blocking when queue is empty)
+        // idle: block for the next line; with requests queued: take what has arrived and run the first
         loop {
-            let line = if queue.is_empty() {
+            let line = if intake.queue.is_empty() {
                 match rx.recv() { Ok(l) => l, Err(_) => return }
             } else {
                 match rx.try_recv() { Ok(l) => l, Err(mpsc::TryRecvError::Empty) => break, Err(_) => return }
             };
-            let v: Value = match serde_json::from_str(line.trim()) {
-                Ok(v) => v,
-                Err(e) => { write_line(&mut conn, &json!({"done": true, "error": format!("bad json: {e}")})); continue; }
-            };
-            if v.get("shutdown").is_some() { return; }
-            if v.get("connected").is_some() || v.get("disconnected").is_some() {
-                queue.clear();
-                continue;
-            }
-            if let Some(c) = v.get("cancel") {
-                queue.retain(|q| {
-                    if &q.id == c {
-                        write_line(&mut conn, &json!({"id": c, "done": true, "cancelled": true, "token_ids": []}));
-                        false
-                    } else { true }
-                });
-                continue;
-            }
-            if v.get("stats").and_then(|x| x.as_bool()) == Some(true) {
-                let used = stores.iter().map(|s| s.seq.pos).sum::<i64>();
-                write_line(&mut conn, &json!({
-                    "id": v["id"], "done": true,
-                    "stats": {
-                        "kv_budget_tokens": total_kv,
-                        "kv_used_tokens": used,
-                        "kv_active_tokens": 0,
-                        "dflash_k": eff_k,
-                    },
-                    "kv_budget_tokens": total_kv,
-                    "kv_used_tokens": used,
-                    "kv_active_tokens": 0, "dflash_k": eff_k,
-                }));
-                continue;
-            }
-            let id = v["id"].clone();
-            let prompt: Vec<i64> = v["prompt_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-            let max_new = v["max_new"].as_u64().unwrap_or(1024) as usize;
-            let mut stop_ids: Vec<i64> = v["stop_token_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-            if !stop_ids.contains(&EOS) { stop_ids.push(EOS); }
-            if !stop_ids.contains(&IM_END) { stop_ids.push(IM_END); }
-            let temp = v["temperature"].as_f64().unwrap_or(1.0) as f32;
-            let top_p = v["top_p"].as_f64().unwrap_or(0.95) as f32;
-            let top_k = v["top_k"].as_i64().unwrap_or(20);
-            let seed = v["seed"].as_u64().unwrap_or(1);
-            if prompt.is_empty() || (prompt.len() + max_new) as i64 >= store_cap - 16 {
-                write_line(&mut conn, &json!({
-                    "id": id, "done": true,
-                    "error": format!("prompt({}) + max_new({}) exceeds store capacity {}", prompt.len(), max_new, store_cap - 16),
-                }));
-                continue;
-            }
-            write_line(&mut conn, &json!({"id": id, "queued": true}));
-            queue.push_back(Req { id, prompt, max_new, stop_ids, params: SampleParams { temperature: temp, top_p, top_k, seed }, t_queue: Instant::now() });
+            let held = stores.iter().map(|s| s.seq.pos).sum::<i64>();
+            if let Ctl::Shutdown = intake.handle(&line, None, false, held) { return; }
         }
 
-        let Some(req) = queue.pop_front() else { continue };
+        let Some(req) = intake.queue.pop_front() else { continue };
         tick += 1;
         let t_start = Instant::now();
         let queue_ms = (t_start - req.t_queue).as_secs_f64() * 1000.0;
@@ -283,6 +374,7 @@ pub fn serve(dir: &Path, socket: &Path) {
             }
         }
 
+        let others = stores.iter().enumerate().filter(|&(i, _)| i != best_si).map(|(_, s)| s.seq.pos).sum::<i64>();
         let st = &mut stores[best_si];
         st.used = tick;
         if best_hit == 0 {
@@ -295,26 +387,42 @@ pub fn serve(dir: &Path, socket: &Path) {
             let ck = st.ckpt.as_ref().unwrap();
             m.gdn_discard(&st.seq);
             ck.restore(&mut st.seq, st.df_st.as_ref());
-        } else {
-            m.gdn_flush(&st.seq);
-        }
+        }   // else: an exact extension of the live history (Model::prefill flushes its pending GDN rows first)
 
-        // Prefill the uncached suffix; if there is a <|im_start|> boundary ahead, pause there to save a Ckpt!
+        // Prefill the uncached suffix; if there is a <|im_start|> boundary ahead, pause there to save a Ckpt
         let t_pf = Instant::now();
+        let tap_win = if df.is_some() { DF_WIN as usize } else { 0 };
         let mut cur_off = best_hit;
-        let ckpt_at = find_ckpt_boundary(&req.prompt, ckpt_min).filter(|&b| b > cur_off && b < req.prompt.len());
+        let ckpt_at = ckpt_min.and_then(|mn| find_ckpt_boundary(&req.prompt, mn)).filter(|&b| b > cur_off && b < req.prompt.len());
+        let mut pf = None;
         if let Some(b) = ckpt_at {
-            let (_, taps1) = m.prefill(&mut st.seq, &req.prompt[cur_off..b], if df.is_some() { 2048 } else { 0 });
-            if let (Some(d), Some(dfs), Some(tp)) = (&df, &st.df_st, taps1) {
-                let n = tp.size()[1];
-                let p0 = Tensor::from_slice(&[(b as i64 - n) as i32]).to_device(Device::Cuda(0));
-                d.absorb_dev(dfs, &tp, &p0, n);
+            match prefill_pieces(&m, &mut st.seq, &req.prompt[cur_off..b], tap_win, &mut intake, &rx, &req.id, others) {
+                Ok((_, taps1)) => {
+                    if let (Some(d), Some(dfs), Some(tp)) = (&df, &st.df_st, taps1) {
+                        let n = tp.size()[1];
+                        let p0 = Tensor::from_slice(&[(b as i64 - n) as i32]).to_device(Device::Cuda(0));
+                        d.absorb_dev(dfs, &tp, &p0, n);
+                    }
+                    st.ckpt = Some(Ckpt::capture(&st.seq, st.df_st.as_ref()));
+                    cur_off = b;
+                }
+                Err(c) => pf = Some(Err(c)),
             }
-            st.ckpt = Some(Ckpt::capture(&st.seq, st.df_st.as_ref()));
-            cur_off = b;
         }
-        let suffix = &req.prompt[cur_off..];
-        let (logits, taps2) = m.prefill(&mut st.seq, suffix, if df.is_some() { 2048 } else { 0 });
+        let pf = pf.unwrap_or_else(|| prefill_pieces(&m, &mut st.seq, &req.prompt[cur_off..], tap_win, &mut intake, &rx, &req.id, others));
+        let (logits, taps2) = match pf {
+            Ok(r) => r,
+            Err(Ctl::Shutdown) => return,
+            Err(_) => {
+                // cancelled mid-prompt: the live history is a partial prompt without its DFlash2 context; drop it (the
+                // store's checkpoint stays valid)
+                m.reset(&mut st.seq);
+                if let Some(d) = &st.df_st { d.reset(); }
+                intake.conn.send(&json!({"id": req.id, "done": true, "cancelled": true, "finish_reason": "abort", "token_ids": [],
+                                         "queue_ms": queue_ms, "prefill_ms": t_pf.elapsed().as_secs_f64() * 1000.0, "prefix_hit_tokens": best_hit}));
+                continue;
+            }
+        };
         let first = spec::sample_one(&logits, req.params, st.seq.pos as u64);
         tch::Cuda::synchronize(0);
         let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
@@ -329,7 +437,7 @@ pub fn serve(dir: &Path, socket: &Path) {
         let t_dec = Instant::now();
         let mut anchor = first;
         out.push(first);
-        write_line(&mut conn, &json!({"id": req.id, "delta": [first]}));
+        intake.conn.send(&json!({"id": req.id, "delta": [first]}));
 
         // Absorb DFlash2 prompt taps AFTER streaming the first token (cuts TTFT on every request!)
         if let (Some(d), Some(dfs), Some(tp)) = (&df, &st.df_st, taps2) {
@@ -344,39 +452,11 @@ pub fn serve(dir: &Path, socket: &Path) {
             if out.len() < req.max_new {
                 let mut drafts = if eff_k > 0 { st.dec.propose(anchor, st.seq.pos) } else { vec![] };
                 while out.len() < req.max_new {
-                    // Check for cancel / new queued requests without blocking
-                    while let Ok(line) = rx.try_recv() {
-                        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
-                            if v.get("shutdown").is_some() { return; }
-                            if v.get("connected").is_some() || v.get("disconnected").is_some() {
-                                cancelled = true;
-                                queue.clear();
-                            } else if v.get("cancel").map_or(false, |c| c == &req.id) {
-                                cancelled = true;
-                            } else if let Some(c) = v.get("cancel") {
-                                queue.retain(|q| {
-                                    if &q.id == c {
-                                        write_line(&mut conn, &json!({"id": c, "done": true, "cancelled": true, "token_ids": []}));
-                                        false
-                                    } else { true }
-                                });
-                            } else if v.get("prompt_ids").is_some() {
-                                let id2 = v["id"].clone();
-                                let pr2: Vec<i64> = v["prompt_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-                                let mn2 = v["max_new"].as_u64().unwrap_or(1024) as usize;
-                                let mut si2: Vec<i64> = v["stop_token_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-                                if !si2.contains(&EOS) { si2.push(EOS); }
-                                if !si2.contains(&IM_END) { si2.push(IM_END); }
-                                let p2 = SampleParams {
-                                    temperature: v["temperature"].as_f64().unwrap_or(1.0) as f32,
-                                    top_p: v["top_p"].as_f64().unwrap_or(0.95) as f32,
-                                    top_k: v["top_k"].as_i64().unwrap_or(20),
-                                    seed: v["seed"].as_u64().unwrap_or(1),
-                                };
-                                write_line(&mut conn, &json!({"id": id2, "queued": true}));
-                                queue.push_back(Req { id: id2, prompt: pr2, max_new: mn2, stop_ids: si2, params: p2, t_queue: Instant::now() });
-                            }
-                        }
+                    // cancel / stats / new requests, without blocking
+                    match intake.drain(&rx, (&req.id, st.seq.pos), true, others + st.seq.pos) {
+                        Ctl::Go => {}
+                        Ctl::Cancel => cancelled = true,
+                        Ctl::Shutdown => return,
                     }
                     if cancelled { break; }
                     if st.seq.pos + eff_k as i64 + 2 >= store_cap { finish_reason = "length"; break; }
@@ -408,7 +488,7 @@ pub fn serve(dir: &Path, socket: &Path) {
                         }
                     }
                     if !delta.is_empty() {
-                        write_line(&mut conn, &json!({"id": req.id, "delta": delta}));
+                        intake.conn.send(&json!({"id": req.id, "delta": delta}));
                     }
                     if stopped { break; }
                 }
@@ -417,7 +497,7 @@ pub fn serve(dir: &Path, socket: &Path) {
         m.gdn_flush(&st.seq);
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-        write_line(&mut conn, &json!({
+        intake.conn.send(&json!({
             "id": req.id,
             "done": true,
             "token_ids": out,

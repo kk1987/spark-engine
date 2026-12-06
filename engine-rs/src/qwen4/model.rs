@@ -602,7 +602,6 @@ pub struct Seq {
     pub states: Vec<LayerState>,
     pub ple_win: Tensor, // [9, 8192] F32
     pub pos: i64,
-    #[allow(dead_code)]
     pub cap: i64,
     pub tokens: Vec<i64>,
     pend_gdn: Vec<Option<(Tensor, Tensor, Tensor)>>, // (qkv, y, ab) per layer
@@ -1027,6 +1026,8 @@ impl Model {
         };
         let total = ids.len();
         assert!(total > 0);
+        // the KV rows of this store end at seq.cap: past it, writes land in the next store's rows (serve.rs admits within it)
+        assert!(seq.pos + total as i64 <= seq.cap, "prefill past the store capacity: {} + {total} > {}", seq.pos, seq.cap);
         let dev = Device::Cuda(0);
         let macro_sz = prefill_macro() as usize;
         let sub_sz = prefill_chunk();
