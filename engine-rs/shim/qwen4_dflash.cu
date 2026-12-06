@@ -11,6 +11,7 @@ namespace q4df {
 constexpr int D = 2048, HQ = 16, HK = 2, GQA = HQ / HK, HD = 128, WIN = 2048;
 constexpr int CONV_G = 128, CONV_GS = 16;
 constexpr int SEL_R = 256, SEL_K = 16;
+constexpr int ATTN_U = 8;   // attn_kernel: keys in flight per warp
 
 __device__ double df_inv_freq[HD / 2];
 
@@ -164,37 +165,65 @@ __global__ __launch_bounds__(256) void attn_kernel(
         qv[2] = f1.x * 0.08838834764831845f; qv[3] = f1.y * 0.08838834764831845f;
     }
 
+    // Warp w folds keys skip + w + 8j in j order (the online softmax is order-dependent: this partition and order fix
+    // the output bits). ATTN_U keys per step: their K / V loads and score butterflies (same xor order as warp_sum) are
+    // independent and overlap, only the fold is serial. One key per step was load-latency-bound once the window filled
+    // (propose 2.2 -> 3.3 ms per round from short to 16K+ context; now 2.1 -> 2.35-2.55).
     float m = -FLT_MAX, l = 0.f, acc[4] = {};
-    for (int t = skip + warp; t < total; t += 8)
+    for (int t0 = skip + warp; t0 < total; t0 += 8 * ATTN_U)
     {
-        const __nv_bfloat16* kr;
-        const __nv_bfloat16* vr;
-        if (t < ctx_len)
+        uint2 uk[ATTN_U], uv[ATTN_U];
+        #pragma unroll
+        for (int j = 0; j < ATTN_U; ++j)
         {
-            int pos = (ring_start + t) % WIN;
-            kr = ck + ((int64_t) pos * HK + kh) * HD;
-            vr = cv + ((int64_t) pos * HK + kh) * HD;
+            int t = t0 + 8 * j;
+            if (t >= total) break;
+            const __nv_bfloat16* kr;
+            const __nv_bfloat16* vr;
+            if (t < ctx_len)
+            {
+                int pos = (ring_start + t) % WIN;
+                kr = ck + ((int64_t) pos * HK + kh) * HD;
+                vr = cv + ((int64_t) pos * HK + kh) * HD;
+            }
+            else
+            {
+                int br = t - ctx_len;
+                kr = bk + ((int64_t) br * HK + kh) * HD;
+                vr = bv + ((int64_t) br * HK + kh) * HD;
+            }
+            uk[j] = __ldg(reinterpret_cast<const uint2*>(kr + lane * 4));
+            uv[j] = __ldg(reinterpret_cast<const uint2*>(vr + lane * 4));
         }
-        else
+        float s[ATTN_U] = {};
+        #pragma unroll
+        for (int j = 0; j < ATTN_U; ++j)
         {
-            int br = t - ctx_len;
-            kr = bk + ((int64_t) br * HK + kh) * HD;
-            vr = bv + ((int64_t) br * HK + kh) * HD;
+            if (t0 + 8 * j >= total) break;
+            float2 k0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uk[j].x));
+            float2 k1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uk[j].y));
+            s[j] = qv[0] * k0.x + qv[1] * k0.y + qv[2] * k1.x + qv[3] * k1.y;
         }
-        uint2 uk = __ldg(reinterpret_cast<const uint2*>(kr + lane * 4));
-        float2 k0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uk.x));
-        float2 k1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uk.y));
-        float s = warp_sum(qv[0] * k0.x + qv[1] * k0.y + qv[2] * k1.x + qv[3] * k1.y);
-        float mn = fmaxf(m, s), corr = (m == -FLT_MAX) ? 0.f : __expf(m - mn), p = __expf(s - mn);
-        l = l * corr + p;
-        uint2 uv = __ldg(reinterpret_cast<const uint2*>(vr + lane * 4));
-        float2 v0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uv.x));
-        float2 v1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uv.y));
-        acc[0] = acc[0] * corr + p * v0.x;
-        acc[1] = acc[1] * corr + p * v0.y;
-        acc[2] = acc[2] * corr + p * v1.x;
-        acc[3] = acc[3] * corr + p * v1.y;
-        m = mn;
+        #pragma unroll
+        for (int i = 16; i > 0; i >>= 1)
+        {
+            #pragma unroll
+            for (int j = 0; j < ATTN_U; ++j) s[j] += __shfl_xor_sync(0xffffffffu, s[j], i);
+        }
+        #pragma unroll
+        for (int j = 0; j < ATTN_U; ++j)
+        {
+            if (t0 + 8 * j >= total) break;
+            float mn = fmaxf(m, s[j]), corr = (m == -FLT_MAX) ? 0.f : __expf(m - mn), p = __expf(s[j] - mn);
+            l = l * corr + p;
+            float2 v0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uv[j].x));
+            float2 v1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uv[j].y));
+            acc[0] = acc[0] * corr + p * v0.x;
+            acc[1] = acc[1] * corr + p * v0.y;
+            acc[2] = acc[2] * corr + p * v1.x;
+            acc[3] = acc[3] * corr + p * v1.y;
+            m = mn;
+        }
     }
     if (lane == 0) { sm_m[warp] = m; sm_l[warp] = l; }
     #pragma unroll
