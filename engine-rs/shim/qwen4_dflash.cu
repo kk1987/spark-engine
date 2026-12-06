@@ -150,7 +150,9 @@ __global__ __launch_bounds__(256) void attn_kernel(
     int r = blockIdx.x, h = blockIdx.y, kh = h / GQA;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int ctx_len = meta[0], ring_start = meta[1];
-    int total = ctx_len + r + 1;   // causal: all ctx_len context tokens + block rows 0..r
+    // causal over context ++ block rows 0..r, limited to the trained sliding window (HF: keys in (pos - WIN, pos]): once
+    // the ring is full, row r skips the r + 1 oldest ring entries; t is the logical ring order, so the ring index holds
+    int total = ctx_len + r + 1, skip = max(0, total - WIN);
 
     const __nv_bfloat16* qr = q + ((int64_t) r * HQ + h) * HD;
     float qv[4];
@@ -163,7 +165,7 @@ __global__ __launch_bounds__(256) void attn_kernel(
     }
 
     float m = -FLT_MAX, l = 0.f, acc[4] = {};
-    for (int t = warp; t < total; t += 8)
+    for (int t = skip + warp; t < total; t += 8)
     {
         const __nv_bfloat16* kr;
         const __nv_bfloat16* vr;

@@ -5,6 +5,9 @@
 // KV cache: FP8 E4M3 with one fp32 scale per (token, kv head).
 // Indexer: 4 heads x 128 queries (Gemma norm + 64-dim RoPE), 1 raw key pooled per 4-token group
 // (mean -> bf16 -> Gemma norm -> 64-dim RoPE at group's first position), scores sum_h relu(q_h . k_g) / sqrt(128).
+// Row r of a chain sits at position pos0 + r; rows attend causally to the selected tokens.
+// split_h2 / fp8x2 / mma16816 / attn_combine / okey / select2 are qwen_qsa.cu's (qqsa) line for line and attn_tcp / attn_fl /
+// prep / pool the same kernels with GQA 8 instead of 12 (m16 rows 8..15 unused): mirror fixes in both files.
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -17,6 +20,7 @@ namespace q4qsa {
 
 constexpr int HQ = 16, HK = 2, GQA = HQ / HK, D = 256, ROT = 64, IH = 4, ID = 128, RING = 32;
 constexpr int SLOTS = HQ + HK + IH + 1;   // 16 + 2 + 4 + 1 = 23 warps per row
+// shared-memory row stride of staged fp8 K / V rows (bytes): 256 + 16 keeps the 8 rows of a fragment load in distinct banks
 constexpr int FL_LD = D + 16;
 
 __device__ double inv_freq[ROT / 2];
@@ -38,6 +42,8 @@ __device__ __forceinline__ void rope_pair(float& a, float& b, int pos, int i)
     b = x2 * c + x1 * s;
 }
 
+// mRoPE position of token `tok` on axis a (as qwen_qsa.cu): the sequence's table for its multimodal prompt (mctl[0] tokens),
+// else tok - mctl[1]. Reserved for vision input: the text-only engine passes no table (mctl null), so the position is tok.
 __device__ __forceinline__ int rope_pos(int tok, int a, const int* __restrict__ mtab, const int* __restrict__ mctl)
 {
     if (!mctl) return tok;
@@ -135,7 +141,7 @@ __global__ __launch_bounds__(256) void prep_kernel(const InT* __restrict__ qp, i
         #pragma unroll
         for (int i = 0; i < 4; ++i) d[lane + 32 * i] = v[i];
     }
-    else if (r >= R - RING)
+    else if (r >= R - RING)       // the ring keeps the last RING positions (earlier rows would collide)
     {
         const InT* src = ip + (int64_t) r * ldi + IH * ID;
         float* d = ring + (pos % RING) * ID;
@@ -144,6 +150,7 @@ __global__ __launch_bounds__(256) void prep_kernel(const InT* __restrict__ qp, i
     }
 }
 
+// For rows closing a 4-token group: pooled[g] = rope_{4g}(GemmaRMS(bf16(mean(raw 4g..4g+3)))) as bf16.
 template <typename InT>
 __global__ void pool_kernel(const float* __restrict__ ring, const InT* __restrict__ ip, int64_t ldi, int R, const int* __restrict__ pos0p,
                             const __nv_bfloat16* __restrict__ ikn, __nv_bfloat16* __restrict__ pooled,
@@ -178,6 +185,8 @@ __global__ void pool_kernel(const float* __restrict__ ring, const InT* __restric
     for (int i = 0; i < 4; ++i) pooled[(int64_t) g * ID + lane + 32 * i] = __float2bfloat16(v[i]);
 }
 
+// Split-K partials: grid (R, HK, splits of SPLIT_TOK selected tokens), (m, l, acc[256]) per (row, q head, split) to scratch,
+// merged by attn_combine_kernel.
 constexpr int SPLIT_TOK = 128;
 
 __device__ __forceinline__ uint32_t h2u(__half2 h) { return *(uint32_t*) &h; }
@@ -191,6 +200,9 @@ __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+// fp32 -> fp16 hi + lo (two MMAs at ~fp32 accuracy): K / V raw fp8 are exact in fp16, the K scale goes on the scores and
+// the V scale into P, and every MMA starts from zero with its result added in fp32 (the tensor cores' own accumulation
+// truncates small terms against a large accumulator).
 __device__ __forceinline__ void split_h2(float a, float b, uint32_t& hi, uint32_t& lo)
 {
     const __half2 h = __floats2half2_rn(a, b);
@@ -337,7 +349,10 @@ __global__ __launch_bounds__(128) void attn_tcp_kernel(
     }
 }
 
-// Prefill flash-style attention (R > 16): 8 Q heads per KV head fit in rows 0..7 of m16.
+// Prefill attention, flash style (R > 16): one block of 128 threads per (row, kv head) walks the row's tokens in tiles of
+// 64: K and V rows go to shared memory with cp.async, S = Q K^T on tensor cores (8 q heads as rows 0..7 of m16 tiles,
+// q fp16 * 1/16, the per-token K scale on the score columns), online softmax per head (running max / sum, accumulators
+// rescaled per tile, tiles in order: deterministic), O += P V (P fp16, V fp8 -> fp16 * per-token scale). Out = O / l * gate.
 constexpr int FT = 64;
 __device__ __forceinline__ void cpa16(void* s, const void* g)
 {
@@ -351,6 +366,8 @@ __global__ __launch_bounds__(128, 4) void attn_fl_kernel(
     const float* __restrict__ gate, OutT* __restrict__ out)
 {
     constexpr int SP = FT + 4;
+    // one tile buffer for K, then V: V's load is issued once the scores are done and overlaps the softmax (one 17 KB
+    // tile instead of two)
     __shared__ __align__(16) uint8_t sKV[FT * FL_LD];
     uint8_t* const sK = sKV;
     uint8_t* const sV = sKV;
@@ -489,6 +506,7 @@ __global__ __launch_bounds__(128, 4) void attn_fl_kernel(
     }
 }
 
+// out[r, h*256 + d] = gate * sum_s exp(m_s - M) acc_s / sum_s exp(m_s - M) l_s, splits in order.
 __global__ void attn_combine_kernel(const float* __restrict__ part_ml, const float* __restrict__ part_acc,
                                     const float* __restrict__ gate, float* __restrict__ out, int splits)
 {
@@ -610,6 +628,9 @@ __device__ __forceinline__ uint32_t okey(float f)
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
+// One block (1024 threads) per row: token list sel[r][0..cnt) = the top-512 visible pooled groups (radix select on the
+// order-preserving score keys, ties taken in index order; groups ascending, 4 tokens each), then the unpooled tail.
+// Rows with <= 512 visible groups take every token 0..pos.
 __global__ __launch_bounds__(1024) void select2_kernel(const float* __restrict__ scores, int R, const int* __restrict__ pos0p, int ld,
                                                        int* __restrict__ sel, int* __restrict__ cnt, int sel_ld)
 {
@@ -632,6 +653,8 @@ __global__ __launch_bounds__(1024) void select2_kernel(const float* __restrict__
     {
         for (int i = tid; i < 256; i += 1024) hist[i] = 0;
         __syncthreads();
+        // bin counts aggregated per warp (the keys of similar scores share their top bytes: one shared atomic per
+        // distinct bin and warp instead of one per lane on the same address)
         for (int g0 = 0; g0 < vis; g0 += 1024)
         {
             const int g = g0 + tid;
@@ -655,7 +678,7 @@ __global__ __launch_bounds__(1024) void select2_kernel(const float* __restrict__
         __syncthreads();
     }
     const uint32_t lt = (1u << lane) - 1u;
-    int eq_before = 0, base = 0;
+    int eq_before = 0, base = 0;   // ties seen in earlier chunks, groups taken in earlier chunks (same in every thread)
     for (int g0 = 0; g0 < vis; g0 += 1024)
     {
         int g = g0 + tid;
@@ -680,7 +703,7 @@ __global__ __launch_bounds__(1024) void select2_kernel(const float* __restrict__
         }
         base += tk_all;
         eq_before += eq_all;
-        __syncthreads();
+        __syncthreads();   // weq / wtk reused by the next chunk
     }
     int n = base * 4;
     for (int t = 4 * vis + tid; t <= pos; t += 1024) out[n + t - 4 * vis] = t;
@@ -700,6 +723,7 @@ static void q4_rope_init(cudaStream_t st)
     done = true;
 }
 
+// mtab / mctl (prep, pool): mRoPE position table + control, reserved for vision input; the text engine passes null.
 int qwen4_qsa_prep(const void* qp, int64_t ldq, const void* kp, int64_t ldk,
                    const void* vp, int64_t ldv, const void* ip, int64_t ldi, int R, const void* pos0,
                    const void* qn, const void* kn, const void* iqn, void* q, void* gate,

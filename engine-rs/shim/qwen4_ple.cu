@@ -13,7 +13,7 @@
 
 namespace q4ple {
 
-constexpr int H = 4, D = 2048, F = H * D, NH = 16, RD = 128, WIN = 9;
+constexpr int H = 4, D = 2048, F = H * D, WIN = 9;
 
 // packed [R * 16, 128] FP8 E4M3 bytes -> emb [R, 2048] fp32
 __global__ void decode_fp8_kernel(const uint8_t* __restrict__ packed, float weight_scale, float* __restrict__ emb, int R)
@@ -81,7 +81,8 @@ __global__ void conv_add_kernel(float* __restrict__ X, const float* __restrict__
     X[i] += gated[i] + conv / (1.0f + __expf(-conv));
 }
 
-// window <- last 9 of (window ++ nrm[0..n))
+// window <- last 9 of (window ++ nrm[0..n)): only rows n - 9.. can survive, so a prefill chunk reads 9 rows per channel
+// instead of all n (a pure selection: bitwise equal)
 __global__ void commit_kernel(float* __restrict__ win, const float* __restrict__ nrm, int n, const int* __restrict__ nd)
 {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -90,7 +91,7 @@ __global__ void commit_kernel(float* __restrict__ win, const float* __restrict__
     float h[WIN];
     #pragma unroll
     for (int t = 0; t < WIN; ++t) h[t] = win[(int64_t) t * F + c];
-    for (int t = 0; t < n; ++t)
+    for (int t = max(n - WIN, 0); t < n; ++t)
     {
         #pragma unroll
         for (int q = 0; q < WIN - 1; ++q) h[q] = h[q + 1];
