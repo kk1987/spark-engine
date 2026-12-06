@@ -92,6 +92,10 @@ TTFT grows with the number of streams because new requests are admitted between 
 Multi-turn follow-ups reuse the previous turn's state: on a 16K-token conversation the next turn's TTFT with Qwen is
 about 0.3 s instead of a full prefill (prompt checkpoints).
 
+### Qwen4-35B-A3B, 1× DGX Spark
+
+<!-- qwen4-bench -->
+
 ### Reproducing
 
 ```bash

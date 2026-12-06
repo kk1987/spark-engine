@@ -84,6 +84,10 @@ TTFT 随流数增加而增长，因为新请求是在正在运行的请求的 de
 多轮对话的后续轮次会复用上一轮的状态：在 16K token 的对话中，Qwen 下一轮的 TTFT 约为 0.3 s，而无需完整 prefill
 （提示词检查点）。
 
+### Qwen4-35B-A3B，1× DGX Spark
+
+<!-- qwen4-bench -->
+
 ### 复现
 
 ```bash
