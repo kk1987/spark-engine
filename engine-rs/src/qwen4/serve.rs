@@ -4,16 +4,19 @@
 //!            "mm": the front end's media items (qwen::vision::parse_items); prompt_ids then hold salted placeholders
 //!            (QWEN4_VISION=1 loads the vision tower; without it such requests are refused)
 //!   replies  {"id","queued":true} | {"id","delta":[ids]} (each round) | {"id","done":true,"token_ids",...timings} | {"id","done":true,"error"}
-//! One sequence at a time: requests queue and run in arrival order, each decoding with the CUDA-graph DFlash2 speculative
-//! round (QWEN4_DFLASH_K drafts) and exact temperature / top_k / top_p sampling (spec.rs). The prompt is prefilled in
-//! pieces of PIECE_TOKENS with the request lines drained in between, so cancel / stats / shutdown are answered within about
-//! two seconds of a long prefill.
+//! Up to QWEN4_SERVE_STORES requests run at once, one per store; more queue and start in arrival order as stores free
+//! up. Each loop turn prefills one piece (PIECE_TOKENS) of the oldest prompt still prefilling, then runs one decode round
+//! over every request past its prefill: the CUDA-graph DFlash2 speculative round (QWEN4_DFLASH_K drafts) with exact
+//! temperature / top_k / top_p sampling (spec.rs), batched when several decode (one target pass over all their rows,
+//! graph.rs BatchDecoder; each request samples as it would alone, so greedy output does not depend on the batch). The
+//! request lines are drained every turn, so cancel / stats / shutdown are answered within about two seconds of a long
+//! prefill; a piece of one prompt holds the decoding requests for as long.
 //! Stores (QWEN4_SERVE_STORES, 1..4, QWEN4_KV_TOKENS / stores positions each) keep their committed history and a prompt
 //! checkpoint at the prompt's last <|im_start|> (QWEN4_SERVE_CKPT=0: off; prompts with at least QWEN4_SERVE_CKPT_MIN,
 //! default 256, tokens before it), so the next turn of a multi-turn agent only prefills what is new (the recurrent GDN
 //! state cannot rewind, so only exact prefixes reuse). A prompt no store holds a prefix of takes the least recently used.
 use super::dflash::{DFlash, DfState, DF_WIN};
-use super::graph::Q4Decoder;
+use super::graph::{BatchDecoder, Q4Decoder};
 use super::model::{prefill_macro, LayerState, Model, Seq, EOS, IM_END, IM_START, WARM_PROMPT};
 use super::spec::{self, SampleParams};
 use super::vision::{self, MmState, Vision};
@@ -152,17 +155,19 @@ fn parse_req(v: &Value, limit: i64, vocab: i64, vision_on: bool) -> Result<Req, 
     Ok(Req { id: v["id"].clone(), prompt, max_new, stop_ids, params, mm, t_queue: Instant::now() })
 }
 
-/// What a request line means for the running request.
-enum Ctl { Go, Cancel, Shutdown }
+/// What a request line means for the running requests.
+enum Ctl { Go, Cancel(Value), Gone, Shutdown }
+
+/// A running request as the intake sees it: its id, the positions its store holds, and whether it is past its prefill.
+struct ActiveView { id: Value, pos: i64, decoding: bool }
 
 /// The request side of the loop: the connection, the queue, and what the stats reply reports.
 struct Intake { conn: Conn, conn_gen: Arc<AtomicUsize>, queue: VecDeque<Req>, limit: i64, vocab: i64, total_kv: i64, n_stores: usize, eff_k: usize,
                 vision: bool }
 
 impl Intake {
-    /// Handle one line from the front end, idle or while a request runs (`active`: its id and the positions its store
-    /// holds; `decoding`: past its prefill; `held`: the positions all stores hold).
-    fn handle(&mut self, line: &str, active: Option<(&Value, i64)>, decoding: bool, held: i64) -> Ctl {
+    /// Handle one line from the front end (`active`: the running requests; `held`: the positions all stores hold).
+    fn handle(&mut self, line: &str, active: &[ActiveView], held: i64) -> Ctl {
         // An unparsable line has no id to answer to (the reply has none, as in the other serve loops). The front end writes
         // every line with json.dumps, so no request of it waits on such a line; its reader drops replies without a known
         // id, so the error is logged here too.
@@ -180,15 +185,15 @@ impl Intake {
         let gone = v.get("connected").is_some()
             || v.get("disconnected").and_then(|g| g.as_u64()) == Some(self.conn_gen.load(Ordering::SeqCst) as u64);
         if gone {
-            if !self.queue.is_empty() || active.is_some() {
-                eprintln!("[qwen4-serve] front end reconnected/closed: dropped {} active, {} queued", active.is_some() as usize, self.queue.len());
+            if !self.queue.is_empty() || !active.is_empty() {
+                eprintln!("[qwen4-serve] front end reconnected/closed: dropped {} active, {} queued", active.len(), self.queue.len());
             }
             self.queue.clear();
-            return if active.is_some() { Ctl::Cancel } else { Ctl::Go };
+            return if active.is_empty() { Ctl::Go } else { Ctl::Gone };
         }
         if v.get("disconnected").is_some() { return Ctl::Go; }
         if let Some(c) = v.get("cancel") {
-            if active.is_some_and(|(id, _)| id == c) { return Ctl::Cancel; }
+            if active.iter().any(|a| &a.id == c) { return Ctl::Cancel(c.clone()); }
             let conn = &self.conn;
             self.queue.retain(|q| {
                 if &q.id != c { return true; }
@@ -199,11 +204,12 @@ impl Intake {
         }
         if v.get("stats").is_some() {
             // the fields of the front end's /metrics (as GLM's engine reports them); KV in positions held
-            let n = active.is_some() as usize;
-            self.conn.send(&json!({"id": v["id"], "stats": {"running": n, "waiting": self.queue.len(), "decoding": (n == 1 && decoding) as usize,
-                "max_seqs": 1, "stores": self.n_stores, "max_stores": self.n_stores, "capacity": self.limit, "kv_pool_tokens": self.total_kv,
+            let decoding = active.iter().filter(|a| a.decoding).count();
+            self.conn.send(&json!({"id": v["id"], "stats": {"running": active.len(), "waiting": self.queue.len(), "decoding": decoding,
+                "max_seqs": self.n_stores, "stores": self.n_stores, "max_stores": self.n_stores, "capacity": self.limit, "kv_pool_tokens": self.total_kv,
                 "kv_budget_tokens": self.total_kv, "kv_allocated_tokens": held, "kv_used_tokens": held,
-                "kv_active_tokens": active.map_or(0, |a| a.1), "batch": false, "dflash_k": self.eff_k, "vision": self.vision}}));
+                "kv_active_tokens": active.iter().map(|a| a.pos).sum::<i64>(), "batch": self.n_stores > 1 && self.eff_k > 0,
+                "dflash_k": self.eff_k, "vision": self.vision}}));
             return Ctl::Go;
         }
         match parse_req(&v, self.limit, self.vocab, self.vision) {
@@ -211,46 +217,6 @@ impl Intake {
             Err(e) => self.conn.send(&json!({"id": v["id"], "done": true, "error": e})),
         }
         Ctl::Go
-    }
-
-    /// Handle the lines that arrived without waiting; `Go` unless one of them cancels the running request or shuts down.
-    fn drain(&mut self, rx: &mpsc::Receiver<String>, active: (&Value, i64), decoding: bool, held: i64) -> Ctl {
-        let mut out = Ctl::Go;
-        while let Ok(line) = rx.try_recv() {
-            match self.handle(&line, Some(active), decoding, held) {
-                Ctl::Go => {}
-                Ctl::Cancel => out = Ctl::Cancel,
-                Ctl::Shutdown => return Ctl::Shutdown,
-            }
-        }
-        out
-    }
-}
-
-/// Prefill `ids` on `seq` in pieces of whole prefill macro chunks (the chunks, and so the numerics, of one call), draining
-/// the request lines in between. Returns the last logits and the DFlash2 taps of the last `taps` tokens as one tensor (as
-/// one call returns them), or the `Ctl` that stopped it (the running request cancelled, or shutdown).
-#[allow(clippy::too_many_arguments)]
-fn prefill_pieces(m: &Model, seq: &mut Seq, ids: &[i64], taps: usize, intake: &mut Intake, rx: &mpsc::Receiver<String>,
-                  id: &Value, others: i64, mut mm: Option<(&Vision, &mut MmState)>) -> Result<(Tensor, Option<Tensor>), Ctl> {
-    let mac = prefill_macro().max(1);
-    let piece = (mac * (PIECE_TOKENS / mac).max(1)) as usize;
-    let tap0 = ids.len() - taps.min(ids.len());
-    let mut parts: Vec<Tensor> = Vec::new();
-    let mut a = 0usize;
-    loop {
-        let e = (a + piece).min(ids.len());
-        let (logits, t) = m.prefill_mm(seq, &ids[a..e], e.saturating_sub(tap0.max(a)), mm.as_mut().map(|(v, s)| (*v, &mut **s)));
-        parts.extend(t);
-        if e == ids.len() {
-            let t = if parts.len() > 1 { Some(Tensor::cat(&parts, 1)) } else { parts.pop() };
-            return Ok((logits, t));
-        }
-        a = e;
-        match intake.drain(rx, (id, seq.pos), false, others + seq.pos) {
-            Ctl::Go => {}
-            c => return Err(c),
-        }
     }
 }
 
@@ -327,6 +293,20 @@ pub fn serve(dir: &Path, socket: &Path) {
         let dec = Q4Decoder::capture(&m, &mut seq, df.as_ref().zip(df_st.as_ref()), eff_k);
         stores.push(Store { seq, df_st, dec, ckpt: None, used: 0 });
     }
+    // batched verify / commit graphs, one per set of two or more stores (indexed by the set's bit mask)
+    let tb = Instant::now();
+    let mut batch: Vec<Option<BatchDecoder>> = (0..1usize << n_stores).map(|_| None).collect();
+    if eff_k > 0 && n_stores >= 2 {
+        for mask in 1..1usize << n_stores {
+            if mask.count_ones() < 2 { continue; }
+            let members: Vec<usize> = (0..n_stores).filter(|i| mask >> i & 1 == 1).collect();
+            let (mut seqs, decs): (Vec<&mut Seq>, Vec<&Q4Decoder>) = stores.iter_mut().enumerate()
+                .filter(|(si, _)| mask >> si & 1 == 1).map(|(_, st)| (&mut st.seq, &st.dec)).unzip();
+            batch[mask] = Some(BatchDecoder::capture(&m, &mut seqs, &decs, members, eff_k));
+        }
+        eprintln!("[qwen4-serve] batched decode: {} store sets captured in {:.1}s", (1usize << n_stores) - n_stores - 1,
+                  tb.elapsed().as_secs_f64());
+    }
     tch::Cuda::synchronize(0);
 
     let _ = std::fs::remove_file(socket);
@@ -361,205 +341,263 @@ pub fn serve(dir: &Path, socket: &Path) {
     let mut intake = Intake { conn: Conn(shared), conn_gen, queue: VecDeque::new(), limit: store_cap - 16, vocab, total_kv, n_stores, eff_k,
                               vision: vis.is_some() };
     let mut tick: u64 = 0;
+    let mut active: Vec<Active> = Vec::new();
+    let mac = prefill_macro().max(1);
+    let piece = (mac * (PIECE_TOKENS / mac).max(1)) as usize;
+    let tap_win = if df.is_some() { DF_WIN as usize } else { 0 };
 
     loop {
-        // idle: block for the next line; with requests queued: take what has arrived and run the first
+        // 1. the request lines: block when there is nothing to run, else take what has arrived
         loop {
-            let line = if intake.queue.is_empty() {
+            let line = if intake.queue.is_empty() && active.is_empty() {
                 match rx.recv() { Ok(l) => l, Err(_) => return }
             } else {
                 match rx.try_recv() { Ok(l) => l, Err(mpsc::TryRecvError::Empty) => break, Err(_) => return }
             };
             let held = stores.iter().map(|s| s.seq.pos).sum::<i64>();
-            if let Ctl::Shutdown = intake.handle(&line, None, false, held) { return; }
+            let views: Vec<ActiveView> = active.iter()
+                .map(|a| ActiveView { id: a.req.id.clone(), pos: stores[a.store].seq.pos, decoding: a.dec.is_some() }).collect();
+            match intake.handle(&line, &views, held) {
+                Ctl::Go => {}
+                Ctl::Cancel(id) => { for a in active.iter_mut().filter(|a| a.req.id == id) { a.cancelled = true; } }
+                Ctl::Gone => { for a in active.iter_mut() { a.cancelled = true; } }
+                Ctl::Shutdown => return,
+            }
         }
 
-        let Some(req) = intake.queue.pop_front() else { continue };
-        tick += 1;
-        let t_start = Instant::now();
-        let queue_ms = (t_start - req.t_queue).as_secs_f64() * 1000.0;
-
-        // Pick best store by longest reusable prefix (exact full history OR saved prompt checkpoint), else LRU
-        let mut best_si = 0usize;
-        let mut best_hit = 0usize;
-        let mut use_ckpt = false;
-        let mut best_lru = u64::MAX;
-        for (si, st) in stores.iter().enumerate() {
-            // Exact extension of live history (must leave >= 1 token to prefill so we get logits)
-            if !st.seq.tokens.is_empty() && st.seq.tokens.len() < req.prompt.len() && req.prompt.starts_with(&st.seq.tokens)
-                && st.seq.tokens.len() > best_hit {
-                best_hit = st.seq.tokens.len();
-                best_si = si;
-                use_ckpt = false;
-            }
-            if let Some(ck) = &st.ckpt {
-                if !ck.ids.is_empty() && ck.ids.len() < req.prompt.len() && req.prompt.starts_with(&ck.ids) && ck.ids.len() > best_hit {
-                    best_hit = ck.ids.len();
+        // 2. admit queued requests into free stores: the free store holding the longest prefix of the prompt (its live
+        // history or its checkpoint), else the least recently used free one
+        while !intake.queue.is_empty() {
+            let busy: Vec<usize> = active.iter().map(|a| a.store).collect();
+            if busy.len() >= n_stores { break; }
+            let req = intake.queue.pop_front().unwrap();
+            tick += 1;
+            let mut best_si = usize::MAX;
+            let mut best_hit = 0usize;
+            let mut use_ckpt = false;
+            let mut best_lru = u64::MAX;
+            for (si, st) in stores.iter().enumerate() {
+                if busy.contains(&si) { continue; }
+                // exact extension of the live history (must leave >= 1 token to prefill so we get logits)
+                if !st.seq.tokens.is_empty() && st.seq.tokens.len() < req.prompt.len() && req.prompt.starts_with(&st.seq.tokens)
+                    && st.seq.tokens.len() > best_hit {
+                    best_hit = st.seq.tokens.len();
                     best_si = si;
-                    use_ckpt = true;
+                    use_ckpt = false;
+                }
+                if let Some(ck) = &st.ckpt {
+                    if !ck.ids.is_empty() && ck.ids.len() < req.prompt.len() && req.prompt.starts_with(&ck.ids) && ck.ids.len() > best_hit {
+                        best_hit = ck.ids.len();
+                        best_si = si;
+                        use_ckpt = true;
+                    }
+                }
+                if best_hit == 0 && st.used < best_lru {
+                    best_lru = st.used;
+                    best_si = si;
                 }
             }
-            if best_hit == 0 && st.used < best_lru {
-                best_lru = st.used;
-                best_si = si;
-            }
+            let st = &mut stores[best_si];
+            st.used = tick;
+            if best_hit == 0 {
+                if st.seq.pos > 0 || !st.seq.tokens.is_empty() {
+                    m.reset(&mut st.seq);
+                }
+                if let Some(d) = &st.df_st { d.reset(); }
+                st.ckpt = None;
+            } else if use_ckpt {
+                let ck = st.ckpt.as_ref().unwrap();
+                m.gdn_discard(&st.seq);
+                ck.restore(&mut st.seq, st.df_st.as_ref());
+            }   // else: an exact extension of the live history (Model::prefill flushes its pending GDN rows first)
+            // positions: the mRoPE table of a multimodal prompt (the whole prompt, prefix included: its rows are the same
+            // as when the prefix was prefilled), else the token index
+            let mm_st = (!req.mm.is_empty()).then(|| {
+                let (pos, delta) = vision::rope_positions(req.prompt.len(), &req.mm);
+                m.set_mrope(&st.seq, &pos, delta);
+                MmState::new(req.mm.clone())
+            });
+            if mm_st.is_none() { m.clear_mrope(&st.seq); }
+            let ckpt_at = ckpt_min.and_then(|mn| find_ckpt_boundary(&req.prompt, mn)).filter(|&b| b > best_hit && b < req.prompt.len());
+            let now = Instant::now();
+            active.push(Active {
+                queue_ms: (now - req.t_queue).as_secs_f64() * 1000.0, t_start: now, store: best_si, best_hit, mm_st,
+                pf: Some(Prefill { a: best_hit, end: ckpt_at.unwrap_or(req.prompt.len()), ckpt_at, parts: Vec::new(), t0: now }),
+                prefill_ms: 0.0, dec: None, out: Vec::new(), finish: None, cancelled: false,
+                rounds: 0, drafted: 0, accepted: 0, t_dec: now, req,
+            });
         }
 
-        let others = stores.iter().enumerate().filter(|&(i, _)| i != best_si).map(|(_, s)| s.seq.pos).sum::<i64>();
-        let st = &mut stores[best_si];
-        st.used = tick;
-        if best_hit == 0 {
-            if st.seq.pos > 0 || !st.seq.tokens.is_empty() {
-                m.reset(&mut st.seq);
-            }
-            if let Some(d) = &st.df_st { d.reset(); }
-            st.ckpt = None;
-        } else if use_ckpt {
-            let ck = st.ckpt.as_ref().unwrap();
-            m.gdn_discard(&st.seq);
-            ck.restore(&mut st.seq, st.df_st.as_ref());
-        }   // else: an exact extension of the live history (Model::prefill flushes its pending GDN rows first)
-
-        // positions: the mRoPE table of a multimodal prompt (the whole prompt, prefix included: its rows are the same as
-        // when the prefix was prefilled), else the token index
-        let mut mm_st = (!req.mm.is_empty()).then(|| {
-            let (pos, delta) = vision::rope_positions(req.prompt.len(), &req.mm);
-            m.set_mrope(&st.seq, &pos, delta);
-            MmState::new(req.mm.clone())
-        });
-        if mm_st.is_none() { m.clear_mrope(&st.seq); }
-
-        // Prefill the uncached suffix; if there is a <|im_start|> boundary ahead, pause there to save a Ckpt
-        let t_pf = Instant::now();
-        let tap_win = if df.is_some() { DF_WIN as usize } else { 0 };
-        let mut cur_off = best_hit;
-        let ckpt_at = ckpt_min.and_then(|mn| find_ckpt_boundary(&req.prompt, mn)).filter(|&b| b > cur_off && b < req.prompt.len());
-        let mut pf = None;
-        if let Some(b) = ckpt_at {
-            let mmr = vis.as_ref().zip(mm_st.as_mut());
-            match prefill_pieces(&m, &mut st.seq, &req.prompt[cur_off..b], tap_win, &mut intake, &rx, &req.id, others, mmr) {
-                Ok((_, taps1)) => {
-                    if let (Some(d), Some(dfs), Some(tp)) = (&df, &st.df_st, taps1) {
+        // 3. one prefill piece (the oldest request still prefilling); the decoding requests wait for it
+        if let Some(ai) = active.iter().position(|a| a.pf.is_some() && !a.cancelled) {
+            let a = &mut active[ai];
+            let st = &mut stores[a.store];
+            let pf = a.pf.as_mut().unwrap();
+            let e = (pf.a + piece).min(pf.end);
+            let tap0 = pf.end - tap_win.min(pf.end);
+            let mmr = vis.as_ref().zip(a.mm_st.as_mut());
+            let (logits, t) = m.prefill_mm(&mut st.seq, &a.req.prompt[pf.a..e], e.saturating_sub(tap0.max(pf.a)), mmr);
+            pf.parts.extend(t);
+            pf.a = e;
+            if e == pf.end {
+                let taps = if pf.parts.len() > 1 { Some(Tensor::cat(&pf.parts, 1)) } else { pf.parts.pop() };
+                pf.parts.clear();
+                if pf.ckpt_at == Some(e) {
+                    // the checkpoint boundary: absorb this part's taps, snapshot the store, go on with the rest
+                    if let (Some(d), Some(dfs), Some(tp)) = (&df, &st.df_st, taps) {
                         let n = tp.size()[1];
-                        let p0 = Tensor::from_slice(&[(b as i64 - n) as i32]).to_device(Device::Cuda(0));
+                        let p0 = Tensor::from_slice(&[(e as i64 - n) as i32]).to_device(Device::Cuda(0));
                         d.absorb_dev(dfs, &tp, &p0, n);
                     }
                     st.ckpt = Some(Ckpt::capture(&st.seq, st.df_st.as_ref()));
-                    cur_off = b;
+                    pf.ckpt_at = None;
+                    pf.end = a.req.prompt.len();
+                } else {
+                    let first = spec::sample_one(&logits, a.req.params, st.seq.pos as u64);
+                    tch::Cuda::synchronize(0);
+                    a.prefill_ms = pf.t0.elapsed().as_secs_f64() * 1000.0;
+                    a.pf = None;
+                    a.t_dec = Instant::now();
+                    a.out.push(first);
+                    intake.conn.send(&json!({"id": a.req.id, "delta": [first]}));
+                    // absorb the DFlash2 prompt taps after the first token is streamed (off the TTFT path)
+                    if let (Some(d), Some(dfs), Some(tp)) = (&df, &st.df_st, taps) {
+                        let n = tp.size()[1];
+                        let p0 = Tensor::from_slice(&[(a.req.prompt.len() as i64 - n) as i32]).to_device(Device::Cuda(0));
+                        d.absorb_dev(dfs, &tp, &p0, n);
+                    }
+                    if a.req.stop_ids.contains(&first) {
+                        a.finish = Some("stop");
+                    } else if a.out.len() >= a.req.max_new {
+                        a.finish = Some("length");
+                    } else {
+                        let drafts = if eff_k > 0 { st.dec.propose(first, st.seq.pos) } else { vec![] };
+                        a.dec = Some(Decoding { anchor: first, drafts });
+                    }
                 }
-                Err(c) => pf = Some(Err(c)),
             }
         }
-        let pf = pf.unwrap_or_else(|| {
-            let mmr = vis.as_ref().zip(mm_st.as_mut());
-            prefill_pieces(&m, &mut st.seq, &req.prompt[cur_off..], tap_win, &mut intake, &rx, &req.id, others, mmr)
-        });
-        let (logits, taps2) = match pf {
-            Ok(r) => r,
-            Err(Ctl::Shutdown) => return,
-            Err(_) => {
+
+        // 4. one decode round over every decoding request: batched when several decode (and DFlash2 is on)
+        for a in active.iter_mut() {
+            if a.dec.is_some() && !a.cancelled && a.finish.is_none() && stores[a.store].seq.pos + eff_k as i64 + 2 >= store_cap {
+                a.finish = Some("length");
+            }
+        }
+        let mut dec_idx: Vec<usize> = (0..active.len())
+            .filter(|&i| active[i].dec.is_some() && !active[i].cancelled && active[i].finish.is_none()).collect();
+        dec_idx.sort_by_key(|&i| active[i].store);
+        let results: Vec<(usize, usize, Vec<i64>)> = if dec_idx.len() >= 2 && eff_k > 0 {
+            let mask = dec_idx.iter().fold(0usize, |mk, &i| mk | 1 << active[i].store);
+            let bd = batch[mask].as_ref().expect("batch decoder for this set of stores");
+            let anchors: Vec<i64> = dec_idx.iter().map(|&i| active[i].dec.as_ref().unwrap().anchor).collect();
+            let drafts: Vec<Vec<i64>> = dec_idx.iter().map(|&i| active[i].dec.as_ref().unwrap().drafts.clone()).collect();
+            let params: Vec<SampleParams> = dec_idx.iter().map(|&i| active[i].req.params).collect();
+            let (mut seqs, decs): (Vec<&mut Seq>, Vec<&Q4Decoder>) = stores.iter_mut().enumerate()
+                .filter(|(si, _)| mask >> si & 1 == 1).map(|(_, st)| (&mut st.seq, &st.dec)).unzip();
+            let outs = bd.round(&m, &mut seqs, &decs, &anchors, &drafts, &params);
+            dec_idx.iter().zip(outs).map(|(&i, o)| {
+                active[i].dec.as_mut().unwrap().drafts = o.drafts;
+                (i, o.accepted, o.emitted)
+            }).collect()
+        } else {
+            dec_idx.iter().map(|&i| {
+                let a = &mut active[i];
+                let st = &mut stores[a.store];
+                let d = a.dec.as_mut().unwrap();
+                if eff_k == 0 {
+                    (i, 0, vec![st.dec.step_nospec(&m, &mut st.seq, d.anchor, a.req.params)])
+                } else {
+                    let (acc, em, next_d) = st.dec.spec_round(&m, &mut st.seq, d.anchor, &d.drafts, a.req.params);
+                    d.drafts = next_d;
+                    (i, acc, em)
+                }
+            }).collect()
+        };
+        for (i, acc, emitted) in results {
+            let a = &mut active[i];
+            a.rounds += 1;
+            a.drafted += eff_k;
+            a.accepted += acc;
+            let mut delta = Vec::with_capacity(emitted.len());
+            for &tok in &emitted {
+                if a.out.len() >= a.req.max_new { break; }
+                a.out.push(tok);
+                delta.push(tok);
+                a.dec.as_mut().unwrap().anchor = tok;
+                if a.req.stop_ids.contains(&tok) { a.finish = Some("stop"); break; }
+            }
+            if a.finish.is_none() && a.out.len() >= a.req.max_new { a.finish = Some("length"); }
+            if !delta.is_empty() { intake.conn.send(&json!({"id": a.req.id, "delta": delta})); }
+        }
+
+        // 5. retire finished and cancelled requests, freeing their stores
+        let mut i = 0;
+        while i < active.len() {
+            let a = &active[i];
+            if !a.cancelled && a.finish.is_none() { i += 1; continue; }
+            let a = active.swap_remove(i);
+            let st = &mut stores[a.store];
+            if a.cancelled && a.pf.is_some() {
                 // cancelled mid-prompt: the live history is a partial prompt without its DFlash2 context; drop it (the
                 // store's checkpoint stays valid)
                 m.reset(&mut st.seq);
                 if let Some(d) = &st.df_st { d.reset(); }
-                intake.conn.send(&json!({"id": req.id, "done": true, "cancelled": true, "finish_reason": "abort", "token_ids": [],
-                                         "queue_ms": queue_ms, "prefill_ms": t_pf.elapsed().as_secs_f64() * 1000.0, "prefix_hit_tokens": best_hit}));
+                intake.conn.send(&json!({"id": a.req.id, "done": true, "cancelled": true, "finish_reason": "abort", "token_ids": [],
+                                         "queue_ms": a.queue_ms, "prefill_ms": a.pf.as_ref().unwrap().t0.elapsed().as_secs_f64() * 1000.0,
+                                         "prefix_hit_tokens": a.best_hit}));
                 continue;
             }
-        };
-        let first = spec::sample_one(&logits, req.params, st.seq.pos as u64);
-        tch::Cuda::synchronize(0);
-        let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
-
-        let mut out = Vec::with_capacity(req.max_new.min(4096));
-        let mut finish_reason = "length";
-        let mut cancelled = false;
-        let mut rounds = 0usize;
-        let mut drafted = 0usize;
-        let mut accepted = 0usize;
-
-        let t_dec = Instant::now();
-        let mut anchor = first;
-        out.push(first);
-        intake.conn.send(&json!({"id": req.id, "delta": [first]}));
-
-        // absorb the DFlash2 prompt taps after the first token is streamed (off the TTFT path)
-        if let (Some(d), Some(dfs), Some(tp)) = (&df, &st.df_st, taps2) {
-            let n = tp.size()[1];
-            let p0 = Tensor::from_slice(&[(req.prompt.len() as i64 - n) as i32]).to_device(Device::Cuda(0));
-            d.absorb_dev(dfs, &tp, &p0, n);
+            m.gdn_flush(&st.seq);
+            let decode_ms = a.t_dec.elapsed().as_secs_f64() * 1000.0;
+            let total_ms = a.t_start.elapsed().as_secs_f64() * 1000.0;
+            intake.conn.send(&json!({
+                "id": a.req.id,
+                "done": true,
+                "token_ids": a.out,
+                "finish_reason": if a.cancelled { "abort" } else { a.finish.unwrap_or("length") },
+                "cancelled": a.cancelled,
+                "queue_ms": a.queue_ms,
+                "prefill_ms": a.prefill_ms,
+                "decode_ms": decode_ms,
+                "total_ms": total_ms,
+                "prefix_hit_tokens": a.best_hit,
+                "rounds": a.rounds,
+                "drafted_tokens": a.drafted,
+                "accepted_drafts": a.accepted,
+                "kv_used_tokens": st.seq.pos,
+                "kv_active_tokens": st.seq.pos,
+                "kv_budget_tokens": total_kv,
+                "mm_encode_ms": a.mm_st.as_ref().map(|s| s.encode_ms),
+                "mm_encoded_tokens": a.mm_st.as_ref().map(|s| s.encoded_tokens),
+            }));
         }
-
-        if req.stop_ids.contains(&first) {
-            finish_reason = "stop";
-        } else {
-            if out.len() < req.max_new {
-                let mut drafts = if eff_k > 0 { st.dec.propose(anchor, st.seq.pos) } else { vec![] };
-                while out.len() < req.max_new {
-                    // cancel / stats / new requests, without blocking
-                    match intake.drain(&rx, (&req.id, st.seq.pos), true, others + st.seq.pos) {
-                        Ctl::Go => {}
-                        Ctl::Cancel => cancelled = true,
-                        Ctl::Shutdown => return,
-                    }
-                    if cancelled { break; }
-                    if st.seq.pos + eff_k as i64 + 2 >= store_cap { finish_reason = "length"; break; }
-
-                    let emitted = if eff_k == 0 {
-                        let nxt = st.dec.step_nospec(&m, &mut st.seq, anchor, req.params);
-                        rounds += 1;
-                        vec![nxt]
-                    } else {
-                        let (acc, em, next_d) = st.dec.spec_round(&m, &mut st.seq, anchor, &drafts, req.params);
-                        rounds += 1;
-                        drafted += eff_k;
-                        accepted += acc;
-                        drafts = next_d;
-                        em
-                    };
-
-                    let mut delta = Vec::with_capacity(emitted.len());
-                    let mut stopped = false;
-                    for &tok in &emitted {
-                        if out.len() >= req.max_new { break; }
-                        out.push(tok);
-                        delta.push(tok);
-                        anchor = tok;
-                        if req.stop_ids.contains(&tok) {
-                            finish_reason = "stop";
-                            stopped = true;
-                            break;
-                        }
-                    }
-                    if !delta.is_empty() {
-                        intake.conn.send(&json!({"id": req.id, "delta": delta}));
-                    }
-                    if stopped { break; }
-                }
-            }
-        }
-        m.gdn_flush(&st.seq);
-        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-        let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-        intake.conn.send(&json!({
-            "id": req.id,
-            "done": true,
-            "token_ids": out,
-            "finish_reason": if cancelled { "abort" } else { finish_reason },
-            "cancelled": cancelled,
-            "queue_ms": queue_ms,
-            "prefill_ms": prefill_ms,
-            "decode_ms": decode_ms,
-            "total_ms": total_ms,
-            "prefix_hit_tokens": best_hit,
-            "rounds": rounds,
-            "drafted_tokens": drafted,
-            "accepted_drafts": accepted,
-            "kv_used_tokens": st.seq.pos,
-            "kv_active_tokens": st.seq.pos,
-            "kv_budget_tokens": total_kv,
-            "mm_encode_ms": mm_st.as_ref().map(|s| s.encode_ms),
-            "mm_encoded_tokens": mm_st.as_ref().map(|s| s.encoded_tokens),
-        }));
     }
+}
+
+/// A prompt being prefilled: done up to `a`, this part ends at `end` (the checkpoint boundary `ckpt_at` first, then the
+/// prompt's end); `parts` collects the DFlash2 taps of the part's last DF_WIN tokens.
+struct Prefill { a: usize, end: usize, ckpt_at: Option<usize>, parts: Vec<Tensor>, t0: Instant }
+
+/// A request past its prefill: the last emitted token and the drafts proposed after it.
+struct Decoding { anchor: i64, drafts: Vec<i64> }
+
+/// A request in a store, from admission to its done reply.
+struct Active {
+    req: Req,
+    store: usize,
+    best_hit: usize,
+    mm_st: Option<MmState>,
+    pf: Option<Prefill>,
+    dec: Option<Decoding>,
+    out: Vec<i64>,
+    finish: Option<&'static str>,
+    cancelled: bool,
+    queue_ms: f64,
+    prefill_ms: f64,
+    t_start: Instant,
+    t_dec: Instant,
+    rounds: usize,
+    drafted: usize,
+    accepted: usize,
 }

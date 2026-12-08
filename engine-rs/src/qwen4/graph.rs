@@ -121,6 +121,21 @@ impl Q4Decoder {
         Vec::<i64>::try_from(self.df_out.as_ref().unwrap().to_device(Device::Cpu)).unwrap()
     }
 
+    /// The verify graph's tap rows `[5, k + 1, 2048]` (what this store's absorb graphs read; a batched verify copies its
+    /// rows of the batch's taps here).
+    pub fn taps(&self) -> &Tensor { self._taps_buf.as_ref().expect("taps: k >= 1") }
+
+    /// The DFlash2 half of a round after a batched verify and commit (`BatchDecoder`): absorb the first `n_commit` tap
+    /// rows (already in `taps()`, verified at `verify_pos`), then propose the next `k` drafts from `anchor` at `pos`.
+    pub fn absorb_propose(&self, n_commit: usize, verify_pos: i64, anchor: i64, pos: i64) -> Vec<i64> {
+        put(&self.pos_buf, &Tensor::from_slice(&[verify_pos as i32]).to_device(dev()));   // the absorb graphs' RoPE start
+        put(self.df_anchor.as_ref().unwrap(), &Tensor::from_slice(&[anchor]).to_device(dev()));
+        put(self.df_pos.as_ref().unwrap(), &Tensor::from_slice(&[pos as i32]).to_device(dev()));
+        self.absorb_gs[n_commit - 1].replay();
+        self.propose_g.as_ref().unwrap().replay();
+        Vec::<i64>::try_from(self.df_out.as_ref().unwrap().to_device(Device::Cpu)).unwrap()
+    }
+
     /// Run one full DFlash2 speculative round:
     /// verify `[anchor, drafts[0..k]]` -> exact sample/verify -> commit `acc+1` rows -> absorb `acc+1` taps -> propose next `k` drafts.
     /// Returns `(accepted_drafts, emitted_tokens, next_drafts)`.
@@ -183,6 +198,126 @@ impl Q4Decoder {
     }
 }
 
+/// Batched verify + commit graphs for one set of stores (2..=8 sequences, each `k + 1` rows): one target pass over all
+/// their rows, then each store's own absorb / propose graphs (`Q4Decoder::absorb_propose`). Bound to the stores' states,
+/// so one is captured per set of stores that decode together.
+pub struct BatchDecoder {
+    pub k: usize,
+    pub members: Vec<usize>, // store indices, in row order
+    verify_g: graph::Owned,
+    commit_g: graph::Owned,
+    ids_buf: Tensor,   // [b * (k + 1)] I64
+    pos_buf: Tensor,   // [b] I32
+    ple_buf: Tensor,   // [b * (k + 1) * 16, 128] U8
+    nd_buf: Tensor,    // [b] I32
+    logits: Tensor,    // [b * (k + 1), VOCAB] F32
+    _taps: Tensor,     // [5, b * (k + 1), 2048] F32
+    _pend_keep: Vec<Tensor>,
+}
+
+/// One member's part of a batched round: what `Q4Decoder::spec_round` returns for a single store.
+pub struct RoundOut { pub accepted: usize, pub emitted: Vec<i64>, pub drafts: Vec<i64> }
+
+impl BatchDecoder {
+    /// Capture for `members` (store indices into `seqs` / `decs`, in row order). The stores' own `Q4Decoder`s must be
+    /// captured already (their tap buffers are the copy targets) and the warm-up has run. Resets the members' states.
+    pub fn capture(m: &Model, seqs: &mut [&mut Seq], decs: &[&Q4Decoder], members: Vec<usize>, k: usize) -> Self {
+        assert!(k >= 1 && members.len() >= 2 && members.len() == seqs.len() && seqs.len() == decs.len());
+        let b = members.len() as i64;
+        let r = (k + 1) as i64;
+        let ids_buf = Tensor::zeros([b * r], (Kind::Int64, dev()));
+        let pos_buf = Tensor::zeros([b], (Kind::Int, dev()));
+        let ple_buf = Tensor::zeros([b * r * PLE_HEADS, PLE_W], (Kind::Uint8, dev()));
+        let nd_buf = Tensor::ones([b], (Kind::Int, dev()));
+        let taps = Tensor::zeros([TAP_LAYERS.len() as i64, b * r, D], (Kind::Float, dev()));
+        let lens = vec![r; b as usize];
+        let (verify_g, logits) = capture_shared(|| {
+            let lg = m.step_multi_dev(seqs, &lens, &ids_buf, &ple_buf, &pos_buf, false, Some(&taps), false);
+            for (i, d) in decs.iter().enumerate() {
+                d.taps().shallow_clone().copy_(&taps.narrow(1, i as i64 * r, r));
+            }
+            lg
+        });
+        let (commit_g, ()) = capture_shared(|| {
+            for (i, s) in seqs.iter_mut().enumerate() {
+                m.commit_dev(s, r, Some(&nd_buf.narrow(0, i as i64, 1)));
+            }
+        });
+        let mut _pend_keep = Vec::new();
+        for s in seqs.iter_mut() {
+            _pend_keep.extend(m.take_pending(s));
+            m.reset(s);
+        }
+        BatchDecoder { k, members, verify_g, commit_g, ids_buf, pos_buf, ple_buf, nd_buf, logits, _taps: taps, _pend_keep }
+    }
+
+    /// One speculative round for every member: `anchors[i]` + `drafts[i]` verified in one pass, each sampled with its own
+    /// parameters, the accepted rows committed, then each store's DFlash2 absorb / propose.
+    pub fn round(&self, m: &Model, seqs: &mut [&mut Seq], decs: &[&Q4Decoder], anchors: &[i64], drafts: &[Vec<i64>],
+                 params: &[SampleParams]) -> Vec<RoundOut> {
+        let k = self.k;
+        let b = self.members.len();
+        let r = k + 1;
+        static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *PROF.get_or_init(|| std::env::var("QWEN4_PROFILE").as_deref() == Ok("1"));
+        let sync = |t: &mut Vec<std::time::Instant>| if prof { tch::Cuda::synchronize(0); t.push(std::time::Instant::now()); };
+        let mut ts = vec![std::time::Instant::now()];
+        let mut ids = Vec::with_capacity(b * r);
+        let mut ple = Vec::with_capacity(b * r * (PLE_HEADS * PLE_W) as usize);
+        let mut pos = Vec::with_capacity(b);
+        for i in 0..b {
+            assert_eq!(drafts[i].len(), k);
+            let s = &seqs[i];
+            assert!(s.pos + (k as i64) < s.cap, "qwen4: KV overflow: verify {r} rows at {} in a store of {}", s.pos, s.cap);
+            let start = ids.len();
+            ids.push(anchors[i]);
+            ids.extend_from_slice(&drafts[i]);
+            ple.extend(m.ple.pack_for_seq(s, &ids[start..]));
+            pos.push(s.pos as i32);
+        }
+        put(&self.ids_buf, &Tensor::from_slice(&ids).to_device(dev()));
+        put(&self.pos_buf, &Tensor::from_slice(&pos).to_device(dev()));
+        put(&self.ple_buf, &Tensor::from_slice(&ple).view([(b * r) as i64 * PLE_HEADS, PLE_W]).to_device(dev()));
+        sync(&mut ts);
+        self.verify_g.replay();
+        sync(&mut ts);
+
+        let mut res = Vec::with_capacity(b);
+        let mut nd = Vec::with_capacity(b);
+        for i in 0..b {
+            let lg = self.logits.narrow(0, (i * r) as i64, r as i64);
+            let (acc, emitted) = spec::verify_drafts(&lg, &drafts[i], params[i], (seqs[i].pos + 1) as u64);
+            nd.push((acc + 1) as i32);
+            res.push((acc, emitted));
+        }
+        sync(&mut ts);
+        put(&self.nd_buf, &Tensor::from_slice(&nd).to_device(dev()));
+        self.commit_g.replay();
+        sync(&mut ts);
+
+        let mut out = Vec::with_capacity(b);
+        for (i, (acc, emitted)) in res.into_iter().enumerate() {
+            let n_commit = acc + 1;
+            let s = &mut seqs[i];
+            let next_anchor = *emitted.last().unwrap();
+            let verify_pos = s.pos;
+            let next_pos = s.pos + n_commit as i64;
+            let start = i * r;
+            s.tokens.extend_from_slice(&ids[start..start + n_commit]);
+            s.pos = next_pos;
+            let next = decs[i].absorb_propose(n_commit, verify_pos, next_anchor, next_pos);
+            out.push(RoundOut { accepted: acc, emitted, drafts: next });
+        }
+        sync(&mut ts);
+        if prof {
+            let d: Vec<f64> = ts.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1e3).collect();
+            eprintln!("[bprof b={b}] ple={:.2}ms verify={:.2}ms sample={:.2}ms commit={:.2}ms absorb+propose={:.2}ms total={:.2}ms",
+                      d[0], d[1], d[2], d[3], d[4], d.iter().sum::<f64>());
+        }
+        out
+    }
+}
+
 /// CLI benchmark & parity check: `spark-engine qwen4-spec <model_dir> <dflash_dir|none> <ids_csv> <max_new> <k> [temp]`
 pub fn cli_spec(model_dir: &Path, dflash_arg: &str, ids_csv: &str, max_new: usize, k: usize, temp: f32) {
     let _guard = tch::no_grad_guard();
@@ -214,7 +349,8 @@ pub fn cli_spec(model_dir: &Path, dflash_arg: &str, ids_csv: &str, max_new: usiz
         eprintln!("[qwen4-spec] eager prefill prompt={} ({:.1} ms, {:.1} tok/s)",
                   prompt.len(), prefill_ms, prompt.len() as f64 * 1000.0 / prefill_ms);
         let _ = logits;
-        let step_ids: Vec<i64> = (0..(k + 1)).map(|i| WARM_PROMPT[3] + i as i64).collect();   // any k + 1 ids
+        let rows = std::env::var("QWEN4_LPROF_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(k + 1);
+        let step_ids: Vec<i64> = (0..rows).map(|i| WARM_PROMPT[3] + i as i64).collect();   // any ids (k + 1 by default)
         for _ in 0..max_new.min(4) {
             let _ = m.step(&mut seq, &step_ids, true, None);
         }

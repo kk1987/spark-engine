@@ -363,7 +363,7 @@ function paintAssistant(v) {
   v.bubble.hidden = !text && (!streaming || !!note);
   if (note) {
     const secs = Math.floor((performance.now() - live.t0) / 1000);
-    const label = (note === "loading" ? t("msg.loadingModel") : note === "queued" ? t("msg.queued").replace("{n}", live.ahead) : t("msg.waiting"))
+    const label = (note === "loading" ? t("msg.loadingModel") : note === "queued" ? t("msg.queued") : t("msg.waiting"))
       + (secs >= 2 ? ` ${secs} s` : "");
     if (v.note.textContent !== label) v.note.replaceChildren(el("span", { class: "spinner" }), label);
   }
@@ -449,9 +449,9 @@ function startLoadWatch(l) {
       const s = await apiJSON("/api/status", undefined, { interactive: false });
       if (live !== l) return;
       setEngine(s);
-      const st = s?.engine?.state, ahead = (s?.requests?.active || 1) - 1;
-      l.note = st === "loading" || st === "unloaded" || st === "unloading" ? "loading" : ahead > 0 ? "queued" : "waiting";
-      l.ahead = ahead;
+      // the engine's queue: requests waiting for a free sequence slot (all slots busy)
+      const st = s?.engine?.state, waiting = s?.requests?.waiting || 0;
+      l.note = st === "loading" || st === "unloaded" || st === "unloading" ? "loading" : waiting > 0 ? "queued" : "waiting";
     } catch (_) { /* keep the previous note */ }
     schedulePaint();
     if (live === l && !l.firstDelta) l.timer = setTimeout(tick, 2000);

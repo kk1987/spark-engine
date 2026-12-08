@@ -1046,40 +1046,72 @@ impl Model {
         taps_dev: Option<&Tensor>,
         do_prof: bool,
     ) -> Tensor {
+        let r = ids_dev.size()[0];
+        self.step_multi_dev(&mut [seq], &[r], ids_dev, ple_dev, pos_dev, commit, taps_dev, do_prof)
+    }
+
+    /// Forward several sequences in one pass: sequence `i` owns `lens[i]` consecutive rows of `ids_dev [R]` (R = sum, at
+    /// most DEC_ROWS; at most 8 sequences), `ple_dev [R * 16, 128] U8` packs their PLE rows in the same order and
+    /// `pos_dev [n] I32` holds each one's first position. The dense layers, the MoE and the head run once over all rows;
+    /// the GDN recurrence, QSA and PLE windows run per sequence (segments). An uncommitted step leaves each sequence its
+    /// own pending rows (views of the shared tensors) for `commit_dev`. Taps and logits are over all rows, in order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_multi_dev(
+        &self,
+        seqs: &mut [&mut Seq],
+        lens: &[i64],
+        ids_dev: &Tensor,
+        ple_dev: &Tensor,
+        pos_dev: &Tensor,
+        commit: bool,
+        taps_dev: Option<&Tensor>,
+        do_prof: bool,
+    ) -> Tensor {
         let mut p_arr = [0.0f64; 10];
         let r = ids_dev.size()[0];
-        // pending GDN rows of the last commit_dev go into S inside this step's recurrence (<= GDN_PEND_ROWS rows) or
-        // before it; a commit step consumes them for good, so pn is cleared after it
-        let fused = r <= GDN_PEND_ROWS;
-        if !fused { self.gdn_flush(seq); }
+        assert!(!seqs.is_empty() && seqs.len() <= 8 && seqs.len() == lens.len() && lens.iter().sum::<i64>() == r);
+        let mut rows = Vec::with_capacity(lens.len());
+        let mut r0 = 0i64;
+        for &t in lens { rows.push((r0, t)); r0 += t; }
+        // pending GDN rows of the last commit_dev go into S inside this step's recurrence (<= GDN_PEND_ROWS rows per
+        // sequence) or before it; a commit step consumes them for good, so pn is cleared after it
+        let fused = lens.iter().all(|&t| t <= GDN_PEND_ROWS);
+        if !fused { for s in seqs.iter() { self.gdn_flush(s); } }
         let x = self.embed_stack(ids_dev);
-        let rows = [(0i64, r)];
         let mut pend: PendApply = None;
         for l in &self.layers {
             if l.idx == self.ple_layer {
                 let tp = if do_prof { tch::Cuda::synchronize(0); Some(std::time::Instant::now()) } else { None };
                 flush_apply(&x, pend.take());
-                let nrm = self.ple.apply(&x, ple_dev, &rows, &[&seq.ple_win]);
-                if commit {
-                    ffi::ple_commit(&seq.ple_win, &nrm, r, None);
-                } else {
-                    seq.pend_ple = Some(nrm);
+                let wins: Vec<&Tensor> = seqs.iter().map(|s| &s.ple_win).collect();
+                let nrm = self.ple.apply(&x, ple_dev, &rows, &wins);
+                for (s, &(a, t)) in seqs.iter_mut().zip(&rows) {
+                    let part = nrm.narrow(0, a, t);
+                    if commit {
+                        ffi::ple_commit(&s.ple_win, &part, t, None);
+                    } else {
+                        s.pend_ple = Some(part);
+                    }
                 }
                 if let Some(t0) = tp { tch::Cuda::synchronize(0); p_arr[6] += t0.elapsed().as_secs_f64() * 1e3; }
             }
             let tap_slot = TAP_LAYERS.iter().position(|&tl| tl == l.idx);
             let tap_slice = tap_slot.and_then(|si| taps_dev.map(|tb| tb.select(0, si as i64)));
-            let gpp = fused.then(|| [seq.gdn_gp.ptr(l.idx)]);
-            let (gp, p2) = Self::block_pend(l, &[&seq.states[l.idx]], &x, &rows, pos_dev, commit,
-                                            gpp.as_ref().map(|a| a.as_slice()),
+            let gpp: Option<Vec<[usize; 3]>> = fused.then(|| seqs.iter().map(|s| s.gdn_gp.ptr(l.idx)).collect());
+            let sts: Vec<&LayerState> = seqs.iter().map(|s| &s.states[l.idx]).collect();
+            let (gp, p2) = Self::block_pend(l, &sts, &x, &rows, pos_dev, commit,
+                                            gpp.as_deref(),
                                             pend.as_ref().map(|(a, b)| (a, b)), tap_slice.as_ref(),
                                             if do_prof { Some(&mut p_arr) } else { None });
             if !commit {
-                seq.pend_gdn[l.idx] = gp;
+                for (s, &(a, t)) in seqs.iter_mut().zip(&rows) {
+                    s.pend_gdn[l.idx] = gp.as_ref().map(|(q, y, ab)| (q.narrow(0, a, t), y.narrow(0, a, t), ab.narrow(0, a, t)));
+                }
             }
             pend = p2;
         }
-        if fused && commit { let _ = seq.gdn_gp.pn.shallow_clone().zero_(); }
+        if fused && commit { for s in seqs.iter() { let _ = s.gdn_gp.pn.shallow_clone().zero_(); } }
+        let seq = &seqs[0];
         let tl = if do_prof { tch::Cuda::synchronize(0); Some(std::time::Instant::now()) } else { None };
         let (_, h) = self.mixer.mix_after(&x, pend.as_ref().map(|(a, b)| (a, b)));
         let lg = self.lm_head.fwd(&h);
