@@ -10,7 +10,8 @@
 //! temperature / top_k / top_p sampling (spec.rs), batched when several decode (one target pass over all their rows,
 //! graph.rs BatchDecoder; each request samples as it would alone, so greedy output does not depend on the batch). The
 //! request lines are drained every turn, so cancel / stats / shutdown are answered within about two seconds of a long
-//! prefill; a piece of one prompt holds the decoding requests for as long.
+//! prefill. A piece holds the decoding requests for as long, so while any decode the pieces shrink to
+//! PIECE_TOKENS_BUSY.
 //! Stores (QWEN4_SERVE_STORES, 1..4, QWEN4_KV_TOKENS / stores positions each) keep their committed history and a prompt
 //! checkpoint at the prompt's last <|im_start|> (QWEN4_SERVE_CKPT=0: off; prompts with at least QWEN4_SERVE_CKPT_MIN,
 //! default 256, tokens before it), so the next turn of a multi-turn agent only prefills what is new (the recurrent GDN
@@ -34,6 +35,8 @@ use tch::{Device, Tensor};
 /// Prompt tokens prefilled between two drains of the request lines (rounded to whole QWEN4_PREFILL_MACRO chunks, so a
 /// pieced prefill runs the same chunks as one call): ~2 s at ~4500 tok/s.
 const PIECE_TOKENS: i64 = 8192;
+/// The piece while other requests decode: they wait for it, ~0.5 s instead of ~2 s, for ~7% slower prefill.
+const PIECE_TOKENS_BUSY: usize = 2048;
 
 fn env_i64(k: &str, d: i64) -> i64 {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
@@ -430,10 +433,11 @@ pub fn serve(dir: &Path, socket: &Path) {
 
         // 3. one prefill piece (the oldest request still prefilling); the decoding requests wait for it
         if let Some(ai) = active.iter().position(|a| a.pf.is_some() && !a.cancelled) {
+            let busy = active.iter().any(|o| o.dec.is_some() && !o.cancelled);
             let a = &mut active[ai];
             let st = &mut stores[a.store];
             let pf = a.pf.as_mut().unwrap();
-            let e = (pf.a + piece).min(pf.end);
+            let e = (pf.a + if busy { piece.min(PIECE_TOKENS_BUSY) } else { piece }).min(pf.end);
             let tap0 = pf.end - tap_win.min(pf.end);
             let mmr = vis.as_ref().zip(a.mm_st.as_mut());
             let (logits, t) = m.prefill_mm(&mut st.seq, &a.req.prompt[pf.a..e], e.saturating_sub(tap0.max(pf.a)), mmr);

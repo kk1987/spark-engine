@@ -1481,6 +1481,232 @@ __global__ void moe_combine_kernel(const PT* __restrict__ pout, const int* __res
     out[(int64_t) r * H + c] = s;
 }
 
+
+// ---- Batched decode GEMVs on tensor cores (5..16 rows: several sequences' verify rows) ----
+// The W4A32 / W8A32 GEMVs above read every weight once per 8 rows and do one FP32 FMA per weight and row on the CUDA
+// cores, loading each row's activations from L1 per weight: past 4 rows they slow down about linearly. These run
+// mma.m16n8k8 TF32 instead: one weight pass for up to 16 rows. Lane (g, q) (g = lane / 4, q = lane % 4) takes column
+// g's 16 weights k0 + 16q .. +16 of each 64-wide K step (one NVFP4 scale block) and the matching activations of rows
+// g and g + 8, and feeds them as the k slots (q, q + 4) of 8 MMAs: the sum over k does not care which slot carries
+// which k, as long as A and B agree. Weights x scale are exact in TF32 (at most 7 significant bits); activations are
+// split into two TF32 parts (2xTF32, about FP32 accuracy); accumulation is FP32. The summation order differs from the
+// CUDA-core GEMVs, so batched rows can round differently from the same row alone.
+__device__ __forceinline__ void mma_tf32(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
+{
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                 "{%0, %1, %2, %3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// x = hi + lo, both TF32: the pair carries about 21 significant bits, so with exact TF32 weights the two MMAs give
+// near-FP32 products (2xTF32).
+__device__ __forceinline__ void split_tf32(float v, uint32_t& hi, uint32_t& lo)
+{
+    hi = __float_as_uint(v) & 0xFFFFE000u;               // the MMA reads 19 bits: truncate instead of cvt.rna
+    lo = __float_as_uint(v - __uint_as_float(hi));       // exact; the MMA drops its low 13 bits
+}
+
+// rows g and g + 8 (zero past M) of x [M, K] at k .. k + 16 -> 16 TF32 pairs (even, odd k) per row
+__device__ __forceinline__ void tc_load_x(const float* __restrict__ x, int M, int K, int g, int k, float (&lo)[16], float (&hi)[16])
+{
+    #pragma unroll
+    for (int h = 0; h < 2; ++h)
+    {
+        const int row = g + 8 * h;
+        float* dst = h ? hi : lo;
+        if (row < M)
+        {
+            const float4* src = reinterpret_cast<const float4*>(x + (int64_t) row * K + k);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) { float4 v = src[i]; dst[4 * i] = v.x; dst[4 * i + 1] = v.y; dst[4 * i + 2] = v.z; dst[4 * i + 3] = v.w; }
+        }
+        else
+        {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) dst[i] = 0.f;
+        }
+    }
+}
+
+// y [M, N], or with split K (gridDim.y > 1) this split's slice of the partials [splits, M, N] (splitk_reduce_kernel)
+__device__ __forceinline__ void tc_store(float* __restrict__ y, int M, int N, int n0, int g, int q, const float (&c)[4], float s0, float s1)
+{
+    y += (int64_t) blockIdx.y * M * N;
+    const int n = n0 + 2 * q;
+    if (g < M)
+    {
+        if (n < N) y[(int64_t) g * N + n] = c[0] * s0;
+        if (n + 1 < N) y[(int64_t) g * N + n + 1] = c[1] * s1;
+    }
+    if (g + 8 < M)
+    {
+        if (n < N) y[(int64_t) (g + 8) * N + n] = c[2] * s0;
+        if (n + 1 < N) y[(int64_t) (g + 8) * N + n + 1] = c[3] * s1;
+    }
+}
+
+// The 4 lanes of an MMA column would read only 32 bytes of a weight row per K step, which leaves most of the DRAM
+// bandwidth unused when the weights stream from memory (lm_head [248320, 2048] at 16 rows: 2.5 ms against 1.4 ms
+// staged, 1.1 ms for one row). So each warp first copies its 32 rows (4 MMA tiles of 8 columns) x 256 K values
+// (128 code bytes and 16 scale bytes per row) with full-line loads into its own shared memory (rows padded to 160
+// bytes: the fragment reads of 8 rows x 4 lanes then hit distinct banks), the next block's loads in flight in registers.
+constexpr int TCS_ROW = 160;
+__global__ __launch_bounds__(128) void nvfp4_gemv_tcs(const float* __restrict__ x, int M, const uint8_t* __restrict__ w,
+                                                      const uint8_t* __restrict__ s, float scale2, int K, int N, float* __restrict__ y)
+{
+    constexpr int NT = 4, ROWS = 32, KB = 256;
+    __shared__ __align__(16) uint8_t sw[4][ROWS * TCS_ROW];
+    __shared__ __align__(16) uint8_t ss[4][ROWS * 16];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+    const int nb = (blockIdx.x * 4 + warp) * ROWS;
+    if (nb >= N) return;
+    float c[NT][4];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) c[t][0] = c[t][1] = c[t][2] = c[t][3] = 0.f;
+    // global copy pattern: instruction i (0..7) moves rows 4i .. 4i + 3, lane -> row 4i + lane / 8, bytes 16 * (lane % 8)
+    const int cr = lane >> 3, cb = (lane & 7) * 16;
+    const uint8_t* gw[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) { int n = nb + 4 * i + cr; n = n < N ? n : N - 1; gw[i] = w + (int64_t) n * (K / 2) + cb; }
+    int ns = nb + lane; ns = ns < N ? ns : N - 1;
+    const uint8_t* gs = s + (int64_t) ns * (K / 16);   // scales: lane -> row nb + lane, 16 bytes per K block
+    const int kl = K / gridDim.y, kb = blockIdx.y * kl;
+    uint4 nw[8], nsc;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) nw[i] = __ldg(reinterpret_cast<const uint4*>(gw[i] + (kb >> 1)));
+    nsc = __ldg(reinterpret_cast<const uint4*>(gs + (kb >> 4)));
+    uint8_t* my = sw[warp];
+    uint8_t* mys = ss[warp];
+    for (int k0 = kb; k0 < kb + kl; k0 += KB)
+    {
+        __syncwarp();
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) *reinterpret_cast<uint4*>(my + (4 * i + cr) * TCS_ROW + cb) = nw[i];
+        *reinterpret_cast<uint4*>(mys + lane * 16) = nsc;
+        __syncwarp();
+        if (k0 + KB < kb + kl)
+        {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) nw[i] = __ldg(reinterpret_cast<const uint4*>(gw[i] + ((k0 + KB) >> 1)));
+            nsc = __ldg(reinterpret_cast<const uint4*>(gs + ((k0 + KB) >> 4)));
+        }
+        #pragma unroll
+        for (int u = 0; u < KB / 64; ++u)
+        {
+            float lo[16], hi[16];
+            tc_load_x(x, M, K, g, k0 + 64 * u + 16 * q, lo, hi);
+            uint2 wb[NT];
+            float sf[NT];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t)
+            {
+                wb[t] = *reinterpret_cast<const uint2*>(my + (8 * t + g) * TCS_ROW + 32 * u + 8 * q);
+                sf[t] = e4m3_f(mys[(8 * t + g) * 16 + 4 * u + q]);
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+            {
+                uint32_t a[4], e[4];
+                split_tf32(lo[2 * j], a[0], e[0]); split_tf32(hi[2 * j], a[1], e[1]);
+                split_tf32(lo[2 * j + 1], a[2], e[2]); split_tf32(hi[2 * j + 1], a[3], e[3]);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t)
+                {
+                    const uint32_t byte = ((j < 4 ? wb[t].x : wb[t].y) >> (8 * (j & 3))) & 0xFFu;
+                    const float2 f = e2m1x2_f2(byte);
+                    const uint32_t b0 = __float_as_uint(f.x * sf[t]), b1 = __float_as_uint(f.y * sf[t]);
+                    mma_tf32(c[t], a, b0, b1);
+                    mma_tf32(c[t], e, b0, b1);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) tc_store(y, M, N, nb + 8 * t, g, q, c[t], scale2, scale2);
+}
+
+// FP8 staged: 32 rows x 128 K values (128 bytes) per copy.
+__global__ __launch_bounds__(128) void fp8_gemv_tcs(const float* __restrict__ x, int M, const uint8_t* __restrict__ qw,
+                                                    const float* __restrict__ row_scale, int K, int N, float* __restrict__ y)
+{
+    constexpr int NT = 4, ROWS = 32, KB = 128;
+    __shared__ __align__(16) uint8_t sw[4][ROWS * TCS_ROW];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+    const int nb = (blockIdx.x * 4 + warp) * ROWS;
+    if (nb >= N) return;
+    float c[NT][4];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) c[t][0] = c[t][1] = c[t][2] = c[t][3] = 0.f;
+    const int cr = lane >> 3, cb = (lane & 7) * 16;
+    const uint8_t* gw[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) { int n = nb + 4 * i + cr; n = n < N ? n : N - 1; gw[i] = qw + (int64_t) n * K + cb; }
+    const int kl = K / gridDim.y, kb = blockIdx.y * kl;
+    uint4 nw[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) nw[i] = __ldg(reinterpret_cast<const uint4*>(gw[i] + kb));
+    uint8_t* my = sw[warp];
+    for (int k0 = kb; k0 < kb + kl; k0 += KB)
+    {
+        __syncwarp();
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) *reinterpret_cast<uint4*>(my + (4 * i + cr) * TCS_ROW + cb) = nw[i];
+        __syncwarp();
+        if (k0 + KB < kb + kl)
+        {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) nw[i] = __ldg(reinterpret_cast<const uint4*>(gw[i] + k0 + KB));
+        }
+        #pragma unroll
+        for (int u = 0; u < KB / 64; ++u)
+        {
+            float lo[16], hi[16];
+            tc_load_x(x, M, K, g, k0 + 64 * u + 16 * q, lo, hi);
+            uint4 wb[NT];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) wb[t] = *reinterpret_cast<const uint4*>(my + (8 * t + g) * TCS_ROW + 64 * u + 16 * q);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+            {
+                uint32_t a[4], e[4];
+                split_tf32(lo[2 * j], a[0], e[0]); split_tf32(hi[2 * j], a[1], e[1]);
+                split_tf32(lo[2 * j + 1], a[2], e[2]); split_tf32(hi[2 * j + 1], a[3], e[3]);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t)
+                {
+                    const uint32_t word = j < 2 ? wb[t].x : j < 4 ? wb[t].y : j < 6 ? wb[t].z : wb[t].w;
+                    const float2 f = e4m3x2_f2((word >> (16 * (j & 1))) & 0xFFFFu);
+                    const uint32_t b0 = __float_as_uint(f.x), b1 = __float_as_uint(f.y);
+                    mma_tf32(c[t], a, b0, b1);
+                    mma_tf32(c[t], e, b0, b1);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t)
+    {
+        const int n = nb + 8 * t + 2 * q;
+        const float s0 = __ldg(row_scale + (n < N ? n : N - 1)), s1 = __ldg(row_scale + (n + 1 < N ? n + 1 : N - 1));
+        tc_store(y, M, N, nb + 8 * t, g, q, c[t], s0, s1);
+    }
+}
+
+// The tensor-core GEMVs take 5..16 rows, K a multiple of 256 above 256, N >= 512 (QWEN4_GEMV_TC=0: never). One warp
+// per 32 output columns; K is split (deterministic partials + splitk_reduce_kernel) until about 1536 warps run.
+__host__ inline bool gemv_tc_on(int M, int K, int N)
+{
+    const char* e = getenv("QWEN4_GEMV_TC");   // host-side, at launch (decode replays captured graphs)
+    return !(e && e[0] == '0') && M > 4 && M <= 16 && K % 256 == 0 && K != 256 && N >= 512;
+}
+__host__ inline int gemv_tc_splits(int N, int K)
+{
+    const int tiles = (N + 31) / 32;
+    int sl = (1536 + tiles - 1) / tiles;
+    while (sl > 1 && K % (256 * sl) != 0) --sl;   // whole 256-value K blocks per split
+    return sl < 1 ? 1 : sl;
+}
 }  // namespace q4fp4
 
 extern "C" {
@@ -1501,12 +1727,26 @@ int qwen4_quant_fp8_bf16(const void* w, int N, int K, void* q, void* row_scale, 
 
 size_t qwen4_gemv_ws_bytes(int M, int N, int K)
 {
+    if (q4fp4::gemv_tc_on(M, K, N))
+    {
+        const int sl = q4fp4::gemv_tc_splits(N, K);
+        return sl > 1 ? (size_t) sl * M * N * 4 + 256 : 256;
+    }
     int sl = (N < 512 && K >= 2048) ? ((K / 512) > 8 ? 8 : (K / 512)) : 1;
     return sl > 1 ? (size_t) sl * M * N * 4 + 256 : 256;
 }
 
 int qwen4_nvfp4_gemv(const void* x, int M, const void* w, const void* s, float scale2, int K, int N, void* y, void* ws, cudaStream_t st)
 {
+    if (q4fp4::gemv_tc_on(M, K, N))
+    {
+        const int sl = ws ? q4fp4::gemv_tc_splits(N, K) : 1;
+        float* out = sl > 1 ? (float*) ws : (float*) y;
+        q4fp4::nvfp4_gemv_tcs<<<dim3((N + 127) / 128, sl), 128, 0, st>>>((const float*) x, M, (const uint8_t*) w, (const uint8_t*) s,
+                                                                         scale2, K, N, out);
+        if (sl > 1) q4fp4::splitk_reduce_kernel<<<(M * N + 255) / 256, 256, 0, st>>>((const float*) ws, sl, M, N, (float*) y);
+        return (int) cudaGetLastError();
+    }
     int r0 = 0;
     while (r0 < M)
     {
@@ -1545,6 +1785,15 @@ int qwen4_nvfp4_gemv(const void* x, int M, const void* w, const void* s, float s
 
 int qwen4_fp8_gemv(const void* x, int M, const void* q, const void* row_scale, int K, int N, void* y, void* ws, cudaStream_t st)
 {
+    if (q4fp4::gemv_tc_on(M, K, N))
+    {
+        const int sl = ws ? q4fp4::gemv_tc_splits(N, K) : 1;
+        float* out = sl > 1 ? (float*) ws : (float*) y;
+        q4fp4::fp8_gemv_tcs<<<dim3((N + 127) / 128, sl), 128, 0, st>>>((const float*) x, M, (const uint8_t*) q, (const float*) row_scale,
+                                                                       K, N, out);
+        if (sl > 1) q4fp4::splitk_reduce_kernel<<<(M * N + 255) / 256, 256, 0, st>>>((const float*) ws, sl, M, N, (float*) y);
+        return (int) cudaGetLastError();
+    }
     int r0 = 0;
     while (r0 < M)
     {

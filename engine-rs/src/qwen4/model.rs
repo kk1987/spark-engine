@@ -192,12 +192,12 @@ impl DenseLin {
                 }
             }
             DecWeight::Fp8 { q, row_scale } => {
-                let ws_b = ffi::gemv_ws_bytes(m.min(8), self.n, self.k);
+                let ws_b = ffi::gemv_ws_bytes(m.min(16), self.n, self.k);
                 let ws = (ws_b > 256).then(|| emp(&[ws_b], Kind::Uint8));
                 ffi::fp8_gemv(x, m, q, row_scale, self.k, self.n, &y, ws.as_ref());
             }
             DecWeight::Nvfp4 { codes, scales, scale2 } => {
-                let ws_b = ffi::gemv_ws_bytes(m.min(8), self.n, self.k);
+                let ws_b = ffi::gemv_ws_bytes(m.min(16), self.n, self.k);
                 let ws = (ws_b > 256).then(|| emp(&[ws_b], Kind::Uint8));
                 ffi::nvfp4_gemv(x, m, codes, scales, *scale2, self.k, self.n, &y, ws.as_ref());
             }
