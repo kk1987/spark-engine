@@ -417,8 +417,8 @@ def wrap_handler(H, app):
                 return
             if p == "/":
                 return self._static("index.html")
-            if p == "/monitor":
-                return self._static("monitor.html")
+            if p == "/monitor":             # the same page, opened on its monitor view
+                return self._static("index.html")
             if p == "/favicon.ico":
                 return self._static("favicon.svg")
             if p.startswith("/web/"):

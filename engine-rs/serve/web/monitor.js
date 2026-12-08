@@ -1,5 +1,7 @@
-// Monitor page: polls /api/status every 2 s, renders tiles, canvas charts and the recent-request table.
+// Monitor view (in index.html next to the chat): while shown, polls /api/status every 2 s and renders tiles, canvas
+// charts and the recent-request table. window.Monitor.show() / hide() are called by the view switch in chat.js.
 "use strict";
+window.Monitor = (() => {
 
 const POLL_MS = 2000, WINDOW_S = 600;
 let status = null, samples = [], busyAction = false;
@@ -234,6 +236,7 @@ async function poll() {
     status = await apiJSON("/api/status", undefined, { interactive: false });
     record(status);
     render();
+    window.onEngineStatus?.(status);       // the header's engine pill
     $("#m-banner").hidden = true;
     setText("m-updated", `${t("mon.updated")} ${new Date().toLocaleTimeString()}`);
   } catch (e) {
@@ -242,8 +245,9 @@ async function poll() {
     b.textContent = e.status ? `${t("err.http")}: ${e.message}` : t("mon.disconnected");
     $("#m-load").disabled = $("#m-unload").disabled = true;
   }
-  setTimeout(poll, POLL_MS);
+  if (shown) timer = setTimeout(poll, POLL_MS);
 }
+let shown = false, timer = null, started = false;
 
 async function action(path) {
   busyAction = true;
@@ -256,14 +260,19 @@ async function action(path) {
 }
 
 function init() {
-  initHeader();
   $("#m-load").addEventListener("click", () => action("/api/load"));
   $("#m-unload").addEventListener("click", () => action("/api/unload"));
   onLangChange(render);
   window.addEventListener("resize", () => { if (status) renderCharts(); });
   matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", render);
-  // The first poll may prompt for a key; later background polls stop prompting once the prompt is cancelled.
-  poll();
 }
 
-init();
+return {
+  show() {
+    if (!started) { started = true; init(); }
+    if (shown) return;
+    shown = true; render(); poll();
+  },
+  hide() { shown = false; clearTimeout(timer); },
+};
+})();

@@ -142,15 +142,32 @@ function renderMarkdown(src) { return renderBlocks(String(src).replace(/\r\n?/g,
 
 // ================================================================ state
 
-const STORE = "spark_chats", CURRENT = "spark_current", SETTINGS = "spark_settings";
+// Each chat is its own localStorage entry (CHAT + id), so tabs that work on different chats never overwrite each other.
+const CHAT = "spark_chat:", LEGACY = "spark_chats", CURRENT = "spark_current", SETTINGS = "spark_settings";
 const EFFORTS = ["off", "low", "high", "xhigh"];
 const MAX_SIDE = 2048;
 
 function loadJSON(key, fallback) {
   try { const v = JSON.parse(localStorage.getItem(key)); return v ?? fallback; } catch (_) { return fallback; }
 }
-let chats = loadJSON(STORE, []);
-if (!Array.isArray(chats)) chats = [];
+function loadChats() {
+  const out = [];
+  try {
+    const old = loadJSON(LEGACY, null);          // one array of every chat, before per-chat entries
+    if (Array.isArray(old)) {
+      for (const c of old) if (c && c.id) localStorage.setItem(CHAT + c.id, JSON.stringify(c));
+      localStorage.removeItem(LEGACY);
+    }
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(CHAT)) continue;
+      const c = loadJSON(k, null);
+      if (c && c.id && Array.isArray(c.messages)) out.push(c);
+    }
+  } catch (e) { console.error(e); }
+  return out;
+}
+let chats = loadChats();
 let currentId = loadJSON(CURRENT, null);
 if (!chats.some(c => c.id === currentId)) currentId = null;
 const settings = Object.assign({ effort: "high", temperature: "", maxTokens: "", system: "" }, loadJSON(SETTINGS, {}));
@@ -169,26 +186,29 @@ function isQuotaError(e) {
   return e && (e.name === "QuotaExceededError" || e.name === "NS_ERROR_DOM_QUOTA_REACHED" || e.code === 22 || e.code === 1014);
 }
 
-// Drop the images of one message, oldest chat first, keeping the open chat for last.
+// Drop the images of one message, oldest chat first, keeping the open chat for last. Returns the chat it changed.
 function dropOneImageSet() {
   const order = chats.slice().sort((a, b) => (a.id === currentId) - (b.id === currentId) || a.updated - b.updated);
   for (const c of order) for (const m of c.messages) {
     if (m.images && m.images.length && m !== live?.msg) {
-      m.droppedImages = (m.droppedImages || 0) + m.images.length; m.images = []; return true;
+      m.droppedImages = (m.droppedImages || 0) + m.images.length; m.images = []; return c;
     }
   }
-  return false;
+  return null;
 }
 
-function saveChats() {
+function saveChat(chat) {
   for (;;) {
-    try { localStorage.setItem(STORE, JSON.stringify(chats)); return true; } catch (e) {
+    try { localStorage.setItem(CHAT + chat.id, JSON.stringify(chat)); return true; } catch (e) {
       if (!isQuotaError(e)) { console.error(e); return false; }
-      if (!dropOneImageSet()) { toast(t("warn.quotaFail"), "error"); return false; }
+      const freed = dropOneImageSet();
+      if (!freed) { toast(t("warn.quotaFail"), "error"); return false; }
+      if (freed !== chat) try { localStorage.setItem(CHAT + freed.id, JSON.stringify(freed)); } catch (_) { /* retried with the next set */ }
       if (!quotaWarned) { quotaWarned = true; toast(t("warn.quota")); }
     }
   }
 }
+function removeChat(chat) { try { localStorage.removeItem(CHAT + chat.id); } catch (_) { /* ignore */ } }
 function saveSettings() { try { localStorage.setItem(SETTINGS, JSON.stringify(settings)); } catch (_) { /* ignore */ } }
 function setCurrent(id) {
   currentId = id;
@@ -217,14 +237,14 @@ function selectChat(id) {
 function renameChat(c) {
   const title = prompt(t("chat.renamePrompt"), c.title);
   if (title == null) return;
-  c.title = title.trim() || c.title; saveChats(); renderSidebar();
+  c.title = title.trim() || c.title; saveChat(c); renderSidebar();
 }
 function deleteChat(c) {
   if (!confirm(t("chat.deleteConfirm"))) return;
   if (live && live.chatId === c.id) live.controller.abort();
   chats = chats.filter(x => x !== c);
   if (currentId === c.id) setCurrent(null);
-  saveChats(); renderSidebar(); renderChat(true);
+  removeChat(c); renderSidebar(); renderChat(true);
 }
 function openSidebar() { $("#chat-app").classList.add("sidebar-open"); $("#menu-btn").setAttribute("aria-expanded", "true"); }
 function closeSidebar() { $("#chat-app").classList.remove("sidebar-open"); $("#menu-btn").setAttribute("aria-expanded", "false"); }
@@ -343,7 +363,8 @@ function paintAssistant(v) {
   v.bubble.hidden = !text && (!streaming || !!note);
   if (note) {
     const secs = Math.floor((performance.now() - live.t0) / 1000);
-    const label = (note === "loading" ? t("msg.loadingModel") : t("msg.waiting")) + (secs >= 2 ? ` ${secs} s` : "");
+    const label = (note === "loading" ? t("msg.loadingModel") : note === "queued" ? t("msg.queued").replace("{n}", live.ahead) : t("msg.waiting"))
+      + (secs >= 2 ? ` ${secs} s` : "");
     if (v.note.textContent !== label) v.note.replaceChildren(el("span", { class: "spinner" }), label);
   }
   v.err.hidden = !m.error;
@@ -406,6 +427,7 @@ function setEngine(status) {
   $("#engine-pill").title = engineLabel(state);
   if (status?.model && !modelId) setModel(status.model);
 }
+window.onEngineStatus = setEngine;
 function setModel(id) { modelId = id; $("#model-name").textContent = id || ""; }
 
 async function pollEngine() {
@@ -427,8 +449,9 @@ function startLoadWatch(l) {
       const s = await apiJSON("/api/status", undefined, { interactive: false });
       if (live !== l) return;
       setEngine(s);
-      const st = s?.engine?.state;
-      l.note = st === "loading" || st === "unloaded" || st === "unloading" ? "loading" : "waiting";
+      const st = s?.engine?.state, ahead = (s?.requests?.active || 1) - 1;
+      l.note = st === "loading" || st === "unloaded" || st === "unloading" ? "loading" : ahead > 0 ? "queued" : "waiting";
+      l.ahead = ahead;
     } catch (_) { /* keep the previous note */ }
     schedulePaint();
     if (live === l && !l.firstDelta) l.timer = setTimeout(tick, 2000);
@@ -496,7 +519,7 @@ async function generate(chat) {
   chat.messages.push(msg);
   chat.updated = Date.now();
   const l = live = { msg, chatId: chat.id, view: null, controller: new AbortController(), t0: performance.now(), note: "waiting" };
-  saveChats(); renderSidebar(); renderChat(true); setBusy(true);
+  saveChat(chat); renderSidebar(); renderChat(true); setBusy(true);
   startLoadWatch(l);
 
   if (!modelId) await fetchModel();
@@ -550,7 +573,7 @@ async function generate(chat) {
     msg.ts = Date.now();
     if (live === l) live = null;
     chat.updated = Date.now();
-    saveChats(); setBusy(false);
+    saveChat(chat); setBusy(false); renderSidebar();
     if (currentId === chat.id) renderChat();
     pollEngine();
   }
@@ -710,8 +733,32 @@ function initComposer() {
 
 // ================================================================ boot
 
+// ================================================================ views
+// Chat and monitor are two views of one page: switching does not reload it, so a reply keeps streaming meanwhile.
+
+function showView(view, push) {
+  const mon = view === "monitor";
+  if (push) history.pushState({ view }, "", mon ? "/monitor" : "/");
+  document.body.dataset.view = view;
+  $("#chat-app").hidden = mon; $("#mon-view").hidden = !mon;
+  $("#menu-btn").hidden = mon;
+  for (const a of document.querySelectorAll("nav a[data-view]")) {
+    if (a.dataset.view === view) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  }
+  document.title = mon ? "Spark Monitor" : "Spark";
+  if (mon) { closeSidebar(); window.Monitor.show(); } else { window.Monitor.hide(); renderChat(); }
+}
+
 function init() {
   initHeader();
+  document.addEventListener("click", e => {
+    const a = e.target.closest("a[data-view]");
+    if (!a || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    if (document.body.dataset.view !== a.dataset.view) showView(a.dataset.view, true);
+  });
+  window.addEventListener("popstate", () => showView(location.pathname === "/monitor" ? "monitor" : "chat", false));
+  showView(location.pathname === "/monitor" ? "monitor" : "chat", false);
   initComposer();
   $("#new-btn").addEventListener("click", () => { selectChat(null); closeSidebar(); $("#input").focus(); });
   $("#menu-btn").addEventListener("click", () => $("#chat-app").classList.contains("sidebar-open") ? closeSidebar() : openSidebar());
@@ -728,9 +775,22 @@ function init() {
   fetchModel();
   pollEngine();
   setInterval(pollEngine, 10000);
-  // Keep chats in sync if another tab changes them while this one is idle.
+  // Follow the chats other tabs add, change or delete; the chat this tab is streaming into stays this tab's.
   window.addEventListener("storage", e => {
-    if (e.key === STORE && !live) { chats = loadJSON(STORE, []); if (!chats.some(c => c.id === currentId)) setCurrent(null); renderSidebar(); renderChat(); }
+    if (e.key === null) { chats = loadChats(); }
+    else if (e.key.startsWith(CHAT)) {
+      const id = e.key.slice(CHAT.length);
+      if (live && live.chatId === id) return;
+      const c = e.newValue ? (() => { try { return JSON.parse(e.newValue); } catch (_) { return null; } })() : null;
+      const i = chats.findIndex(x => x.id === id);
+      if (c && c.id === id && Array.isArray(c.messages)) { if (i >= 0) chats[i] = c; else chats.push(c); }
+      else if (!e.newValue && i >= 0) chats.splice(i, 1);
+      else return;
+      if (id !== currentId) { renderSidebar(); return; }
+      if (editing) return;                 // do not throw away an inline edit; the next save wins
+    } else return;
+    if (!chats.some(c => c.id === currentId)) setCurrent(null);
+    renderSidebar(); renderChat();
   });
 }
 

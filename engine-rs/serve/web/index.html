@@ -8,17 +8,18 @@
 <link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/web/app.css">
 <script defer src="/web/common.js"></script>
+<script defer src="/web/monitor.js"></script>
 <script defer src="/web/chat.js"></script>
 </head>
 <body>
 <header class="header">
   <button class="btn ghost icon menu-btn" id="menu-btn" type="button" data-i18n-title="chat.chats" aria-expanded="false">
     <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
-  <a class="brand" href="/"><img src="/web/favicon.svg" alt="">Spark <span class="brand-sub" data-i18n="app.sub">Local inference</span></a>
-  <nav><a href="/" aria-current="page" data-i18n="nav.chat">Chat</a><a href="/monitor" data-i18n="nav.monitor">Monitor</a></nav>
+  <a class="brand" href="/" data-view="chat"><img src="/web/favicon.svg" alt="">Spark <span class="brand-sub" data-i18n="app.sub">Local inference</span></a>
+  <nav><a href="/" data-view="chat" data-i18n="nav.chat">Chat</a><a href="/monitor" data-view="monitor" data-i18n="nav.monitor">Monitor</a></nav>
   <span class="spacer"></span>
   <span class="model-name" id="model-name"></span>
-  <a class="engine-pill" id="engine-pill" href="/monitor"><span class="dot" id="engine-dot"></span><span class="engine-text" id="engine-text">…</span></a>
+  <a class="engine-pill" id="engine-pill" href="/monitor" data-view="monitor"><span class="dot" id="engine-dot"></span><span class="engine-text" id="engine-text">…</span></a>
   <button class="btn ghost" id="lang-btn" type="button" data-i18n="lang.toggle">中文</button>
   <button class="btn ghost icon" id="key-btn" type="button" data-i18n-title="key.button">
     <svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3M16 7l3 3M14 9l2 2"/></svg></button>
@@ -68,6 +69,80 @@
       </form>
     </div>
   </main>
-</div>
+ </div>
+<main class="mon" id="mon-view" hidden>
+  <div class="mon-top">
+    <h1 data-i18n="mon.title">System monitor</h1>
+    <span class="model-name" id="m-model"></span>
+    <span class="spacer"></span>
+    <span class="muted small" id="m-updated"></span>
+  </div>
+  <div class="banner" id="m-banner" hidden></div>
+
+  <div class="tiles">
+    <section class="tile">
+      <div class="tile-label" data-i18n="mon.engine">Engine</div>
+      <div class="tile-value"><span class="dot" id="m-dot"></span><span id="m-state">—</span></div>
+      <dl class="kv" id="kv-engine"></dl>
+      <div class="tile-actions">
+        <button class="btn primary" id="m-load" type="button" data-i18n="mon.load" disabled>Load</button>
+        <button class="btn" id="m-unload" type="button" data-i18n="mon.unload" disabled>Unload</button>
+      </div>
+    </section>
+    <section class="tile">
+      <div class="tile-label" data-i18n="mon.idle">Idle unload</div>
+      <div class="tile-value" id="m-idle">—</div>
+      <dl class="kv" id="kv-idle"></dl>
+    </section>
+    <section class="tile">
+      <div class="tile-label" data-i18n="mon.memory">Memory</div>
+      <div class="tile-value" id="m-mem">—</div>
+      <div class="bar" id="m-membar"></div>
+      <dl class="kv" id="kv-mem"></dl>
+    </section>
+    <section class="tile">
+      <div class="tile-label" data-i18n="mon.gpu">GPU</div>
+      <div class="tile-value" id="m-gpu">—</div>
+      <dl class="kv" id="kv-gpu"></dl>
+    </section>
+    <section class="tile">
+      <div class="tile-label" data-i18n="mon.cpu">CPU</div>
+      <div class="tile-value" id="m-cpu">—</div>
+      <dl class="kv" id="kv-cpu"></dl>
+    </section>
+    <section class="tile">
+      <div class="tile-label" data-i18n="mon.requests">Requests</div>
+      <div class="tile-value" id="m-req">—</div>
+      <dl class="kv" id="kv-req"></dl>
+    </section>
+    <section class="tile">
+      <div class="tile-label" data-i18n="mon.last">Last request</div>
+      <div class="tile-value" id="m-last">—</div>
+      <dl class="kv" id="kv-last"></dl>
+    </section>
+  </div>
+
+  <div class="charts">
+    <section class="chart"><div class="chart-head" id="h-mem"></div><canvas id="c-mem"></canvas></section>
+    <section class="chart"><div class="chart-head" id="h-gpu"></div><canvas id="c-gpu"></canvas></section>
+    <section class="chart"><div class="chart-head" id="h-gputp"></div><canvas id="c-gputp"></canvas></section>
+    <section class="chart"><div class="chart-head" id="h-decode"></div><canvas id="c-decode"></canvas></section>
+  </div>
+
+  <section class="panel">
+    <h2 data-i18n="mon.recent">Recent requests</h2>
+    <div class="table-scroll">
+      <table class="req-table">
+        <thead><tr>
+          <th data-i18n="mon.time">Time</th><th data-i18n="mon.prompt">Prompt</th><th data-i18n="mon.completion">Output</th>
+          <th data-i18n="mon.cached">Cached</th><th data-i18n="mon.ttft">TTFT</th><th data-i18n="mon.prefillTs">Prefill tok/s</th>
+          <th data-i18n="mon.decodeTs">Decode tok/s</th><th data-i18n="mon.accept">Accept/round</th><th data-i18n="mon.images">Images</th>
+          <th data-i18n="mon.finish">Finish</th>
+        </tr></thead>
+        <tbody id="m-rows"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
 </body>
 </html>

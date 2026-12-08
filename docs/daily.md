@@ -70,9 +70,11 @@ compares fp16 and FP32 attention.
 
 ## Web UI
 
-`GET /` is the chat page, `GET /monitor` the monitor; both are static files in `engine-rs/serve/web/` (no build step, no
-external requests) and ask for the API key when the server answers 401. The chat keeps conversations in the browser's
-localStorage, shows the thinking separately, renders Markdown, takes pictures by button, paste or drag-and-drop
+`GET /` opens the chat, `GET /monitor` the monitor: two views of one static page in `engine-rs/serve/web/` (no build
+step, no external requests), so switching between them does not interrupt a reply that is streaming. The page asks for
+the API key when the server answers 401. The chat keeps each conversation in its own localStorage entry, so several tabs
+or windows can be open at once; the engine runs one request at a time, and a request sent while another is running
+shows that it is queued. The chat shows the thinking separately, renders Markdown, takes pictures by button, paste or drag-and-drop
 (downscaled in the browser to 2048 px), and shows decode / prefill speed, time to first token and model load time per
 answer. The monitor polls `GET /api/status` (engine state, idle countdown, memory, GPU from `nvidia-smi`, CPU, the last
 100 requests) and has load / unload buttons.
