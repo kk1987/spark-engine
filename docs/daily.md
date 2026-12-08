@@ -71,8 +71,8 @@ compares fp16 and FP32 attention.
 ## Concurrency
 
 Each store (QWEN4_SERVE_STORES, 1..4, QWEN4_KV_TOKENS / stores positions each) runs one request; more queue in arrival
-order. The service runs 4 stores x 262144 (QWEN4_KV_TOKENS=1048576: KV pool 10.8 GiB instead of 2.7, the engine about
-36.5 GiB instead of 28), so every request keeps the full context. Every loop turn prefills one piece of the oldest
+order. The service runs 4 stores x 262144 (QWEN4_KV_TOKENS=1048576: KV pool 10.8 GiB instead of 2.7, engine RSS
+about 39 GiB instead of 28, so SPARK_MIN_FREE_GIB=46), and every request keeps the full context. Every loop turn prefills one piece of the oldest
 prompt still prefilling (8192 tokens, 2048 while others decode: they wait for it, about 0.5 s), then runs one decode
 round over every decoding request: one target pass over all their verify rows (`BatchDecoder` in `qwen4/graph.rs`,
 CUDA graphs captured per set of stores), then each store's DFlash2 absorb / propose. Dense projections take
