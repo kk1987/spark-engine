@@ -1,6 +1,8 @@
 //! `qwen4-serve <model_dir> <socket>`: single-GPU serving loop for Qwen4-35B-A3B (the newline-JSON protocol of the GLM
 //! serve loop, so serve/qwen4_server.py reuses the OpenAI front end).
-//!   request  {"id","prompt_ids","max_new","stop_token_ids","temperature","top_p","top_k","seed"} | {"cancel":id} | {"id","stats":true}
+//!   request  {"id","prompt_ids","max_new","stop_token_ids","temperature","top_p","top_k","seed","mm"?} | {"cancel":id} | {"id","stats":true}
+//!            "mm": the front end's media items (qwen::vision::parse_items); prompt_ids then hold salted placeholders
+//!            (QWEN4_VISION=1 loads the vision tower; without it such requests are refused)
 //!   replies  {"id","queued":true} | {"id","delta":[ids]} (each round) | {"id","done":true,"token_ids",...timings} | {"id","done":true,"error"}
 //! One sequence at a time: requests queue and run in arrival order, each decoding with the CUDA-graph DFlash2 speculative
 //! round (QWEN4_DFLASH_K drafts) and exact temperature / top_k / top_p sampling (spec.rs). The prompt is prefilled in
@@ -14,6 +16,8 @@ use super::dflash::{DFlash, DfState, DF_WIN};
 use super::graph::Q4Decoder;
 use super::model::{prefill_macro, LayerState, Model, Seq, EOS, IM_END, IM_START, WARM_PROMPT};
 use super::spec::{self, SampleParams};
+use super::vision::{self, MmState, Vision};
+use crate::qwen::vision::MmItem;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -95,6 +99,7 @@ struct Req {
     max_new: usize,
     stop_ids: Vec<i64>,
     params: SampleParams,
+    mm: Vec<MmItem>,
     t_queue: Instant,
 }
 
@@ -112,7 +117,7 @@ impl Conn {
 /// A request line, checked before it is queued: integer prompt ids inside the vocabulary (an id outside it would trip a
 /// device assert in the embedding gather and take the engine down), max_new >= 1, and prompt + max_new inside a store
 /// (`limit` = store capacity - 16: the draft block and the verify rows past the last token).
-fn parse_req(v: &Value, limit: i64, vocab: i64) -> Result<Req, String> {
+fn parse_req(v: &Value, limit: i64, vocab: i64, vision_on: bool) -> Result<Req, String> {
     let ints = |k: &str| -> Result<Vec<i64>, String> {
         match &v[k] {
             Value::Null => Ok(Vec::new()),
@@ -122,8 +127,16 @@ fn parse_req(v: &Value, limit: i64, vocab: i64) -> Result<Req, String> {
     };
     let prompt = ints("prompt_ids")?;
     let max_new = match &v["max_new"] { Value::Null => 1024, x => x.as_u64().ok_or_else(|| format!("max_new must be a positive integer, got {x}"))? as usize };
-    if let Some(t) = prompt.iter().find(|&&t| t < 0 || t >= vocab) {
-        return Err(format!("prompt token id {t} is outside the vocabulary [0, {vocab})"));
+    let mm = vision::parse_items(&v["mm"])?;
+    if !mm.is_empty() && !vision_on {
+        return Err("image / video input needs the vision tower (QWEN4_VISION=1)".into());
+    }
+    if mm.is_empty() {
+        if let Some(t) = prompt.iter().find(|&&t| t < 0 || t >= vocab) {
+            return Err(format!("prompt token id {t} is outside the vocabulary [0, {vocab})"));
+        }
+    } else {
+        vision::validate(&prompt, vocab, &mm)?;
     }
     if prompt.is_empty() || max_new == 0 || (prompt.len() + max_new) as i64 >= limit {
         return Err(format!("invalid request: {} prompt tokens + {max_new} new must be >= 1 each and fit {limit} tokens", prompt.len()));
@@ -136,14 +149,15 @@ fn parse_req(v: &Value, limit: i64, vocab: i64) -> Result<Req, String> {
         top_k: v["top_k"].as_i64().unwrap_or(20),
         seed: v["seed"].as_u64().unwrap_or(0),
     };
-    Ok(Req { id: v["id"].clone(), prompt, max_new, stop_ids, params, t_queue: Instant::now() })
+    Ok(Req { id: v["id"].clone(), prompt, max_new, stop_ids, params, mm, t_queue: Instant::now() })
 }
 
 /// What a request line means for the running request.
 enum Ctl { Go, Cancel, Shutdown }
 
 /// The request side of the loop: the connection, the queue, and what the stats reply reports.
-struct Intake { conn: Conn, conn_gen: Arc<AtomicUsize>, queue: VecDeque<Req>, limit: i64, vocab: i64, total_kv: i64, n_stores: usize, eff_k: usize }
+struct Intake { conn: Conn, conn_gen: Arc<AtomicUsize>, queue: VecDeque<Req>, limit: i64, vocab: i64, total_kv: i64, n_stores: usize, eff_k: usize,
+                vision: bool }
 
 impl Intake {
     /// Handle one line from the front end, idle or while a request runs (`active`: its id and the positions its store
@@ -189,10 +203,10 @@ impl Intake {
             self.conn.send(&json!({"id": v["id"], "stats": {"running": n, "waiting": self.queue.len(), "decoding": (n == 1 && decoding) as usize,
                 "max_seqs": 1, "stores": self.n_stores, "max_stores": self.n_stores, "capacity": self.limit, "kv_pool_tokens": self.total_kv,
                 "kv_budget_tokens": self.total_kv, "kv_allocated_tokens": held, "kv_used_tokens": held,
-                "kv_active_tokens": active.map_or(0, |a| a.1), "batch": false, "dflash_k": self.eff_k}}));
+                "kv_active_tokens": active.map_or(0, |a| a.1), "batch": false, "dflash_k": self.eff_k, "vision": self.vision}}));
             return Ctl::Go;
         }
-        match parse_req(&v, self.limit, self.vocab) {
+        match parse_req(&v, self.limit, self.vocab, self.vision) {
             Ok(r) => { self.conn.send(&json!({"id": r.id, "queued": true})); self.queue.push_back(r); }
             Err(e) => self.conn.send(&json!({"id": v["id"], "done": true, "error": e})),
         }
@@ -218,7 +232,7 @@ impl Intake {
 /// one call returns them), or the `Ctl` that stopped it (the running request cancelled, or shutdown).
 #[allow(clippy::too_many_arguments)]
 fn prefill_pieces(m: &Model, seq: &mut Seq, ids: &[i64], taps: usize, intake: &mut Intake, rx: &mpsc::Receiver<String>,
-                  id: &Value, others: i64) -> Result<(Tensor, Option<Tensor>), Ctl> {
+                  id: &Value, others: i64, mut mm: Option<(&Vision, &mut MmState)>) -> Result<(Tensor, Option<Tensor>), Ctl> {
     let mac = prefill_macro().max(1);
     let piece = (mac * (PIECE_TOKENS / mac).max(1)) as usize;
     let tap0 = ids.len() - taps.min(ids.len());
@@ -226,7 +240,7 @@ fn prefill_pieces(m: &Model, seq: &mut Seq, ids: &[i64], taps: usize, intake: &m
     let mut a = 0usize;
     loop {
         let e = (a + piece).min(ids.len());
-        let (logits, t) = m.prefill(seq, &ids[a..e], e.saturating_sub(tap0.max(a)));
+        let (logits, t) = m.prefill_mm(seq, &ids[a..e], e.saturating_sub(tap0.max(a)), mm.as_mut().map(|(v, s)| (*v, &mut **s)));
         parts.extend(t);
         if e == ids.len() {
             let t = if parts.len() > 1 { Some(Tensor::cat(&parts, 1)) } else { parts.pop() };
@@ -274,6 +288,14 @@ pub fn serve(dir: &Path, socket: &Path) {
         None
     };
     let eff_k = df.as_ref().map_or(0, |d| k.min(d.block_size - 1));
+    let vis = vision::enabled().then(|| {
+        let ck = super::load::Checkpoint::open(dir, Device::Cuda(0));
+        let v = Vision::load(&ck);
+        // warm the tower's kernels (FP32 GEMM, memory-efficient attention) off the first request
+        let (px, g, gh, gw) = v.pixels(&Tensor::zeros([1, 64, 64, 3], (tch::Kind::Uint8, Device::Cuda(0))));
+        let _ = v.forward(&px, g, gh, gw);
+        v
+    });
     let pool = m.new_kv_pool(total_kv);
 
     // Build stores and capture CUDA graphs
@@ -336,7 +358,8 @@ pub fn serve(dir: &Path, socket: &Path) {
     }
 
     let vocab = m.embed.size()[0];
-    let mut intake = Intake { conn: Conn(shared), conn_gen, queue: VecDeque::new(), limit: store_cap - 16, vocab, total_kv, n_stores, eff_k };
+    let mut intake = Intake { conn: Conn(shared), conn_gen, queue: VecDeque::new(), limit: store_cap - 16, vocab, total_kv, n_stores, eff_k,
+                              vision: vis.is_some() };
     let mut tick: u64 = 0;
 
     loop {
@@ -397,6 +420,15 @@ pub fn serve(dir: &Path, socket: &Path) {
             ck.restore(&mut st.seq, st.df_st.as_ref());
         }   // else: an exact extension of the live history (Model::prefill flushes its pending GDN rows first)
 
+        // positions: the mRoPE table of a multimodal prompt (the whole prompt, prefix included: its rows are the same as
+        // when the prefix was prefilled), else the token index
+        let mut mm_st = (!req.mm.is_empty()).then(|| {
+            let (pos, delta) = vision::rope_positions(req.prompt.len(), &req.mm);
+            m.set_mrope(&st.seq, &pos, delta);
+            MmState::new(req.mm.clone())
+        });
+        if mm_st.is_none() { m.clear_mrope(&st.seq); }
+
         // Prefill the uncached suffix; if there is a <|im_start|> boundary ahead, pause there to save a Ckpt
         let t_pf = Instant::now();
         let tap_win = if df.is_some() { DF_WIN as usize } else { 0 };
@@ -404,7 +436,8 @@ pub fn serve(dir: &Path, socket: &Path) {
         let ckpt_at = ckpt_min.and_then(|mn| find_ckpt_boundary(&req.prompt, mn)).filter(|&b| b > cur_off && b < req.prompt.len());
         let mut pf = None;
         if let Some(b) = ckpt_at {
-            match prefill_pieces(&m, &mut st.seq, &req.prompt[cur_off..b], tap_win, &mut intake, &rx, &req.id, others) {
+            let mmr = vis.as_ref().zip(mm_st.as_mut());
+            match prefill_pieces(&m, &mut st.seq, &req.prompt[cur_off..b], tap_win, &mut intake, &rx, &req.id, others, mmr) {
                 Ok((_, taps1)) => {
                     if let (Some(d), Some(dfs), Some(tp)) = (&df, &st.df_st, taps1) {
                         let n = tp.size()[1];
@@ -417,7 +450,10 @@ pub fn serve(dir: &Path, socket: &Path) {
                 Err(c) => pf = Some(Err(c)),
             }
         }
-        let pf = pf.unwrap_or_else(|| prefill_pieces(&m, &mut st.seq, &req.prompt[cur_off..], tap_win, &mut intake, &rx, &req.id, others));
+        let pf = pf.unwrap_or_else(|| {
+            let mmr = vis.as_ref().zip(mm_st.as_mut());
+            prefill_pieces(&m, &mut st.seq, &req.prompt[cur_off..], tap_win, &mut intake, &rx, &req.id, others, mmr)
+        });
         let (logits, taps2) = match pf {
             Ok(r) => r,
             Err(Ctl::Shutdown) => return,
@@ -522,6 +558,8 @@ pub fn serve(dir: &Path, socket: &Path) {
             "kv_used_tokens": st.seq.pos,
             "kv_active_tokens": st.seq.pos,
             "kv_budget_tokens": total_kv,
+            "mm_encode_ms": mm_st.as_ref().map(|s| s.encode_ms),
+            "mm_encoded_tokens": mm_st.as_ref().map(|s| s.encoded_tokens),
         }));
     }
 }

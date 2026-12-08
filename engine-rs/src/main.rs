@@ -91,6 +91,7 @@ fn main() {
         Some("census") => census(Path::new(&args[2])),
         Some("qwen-serve") => qwen::serve::serve(Path::new(&args[2]), Path::new(&args[3])),
         Some("qwen4-serve") => qwen4::serve::serve(Path::new(&args[2]), Path::new(&args[3])),
+        Some("qwen4-vision-probe") => qwen4::vision::probe(Path::new(&args[2]), &args[3], args[4].parse().unwrap(), args[5].parse().unwrap()),
         Some("qwen4-gen") => qwen4::model::cli_gen(Path::new(&args[2]), &args[3],
             args.get(4).and_then(|s| s.parse().ok()).unwrap_or(64)),
         Some("qwen4-kl") => qwen4::model::cli_kl(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),

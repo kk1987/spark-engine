@@ -343,7 +343,7 @@ impl MmState {
 }
 
 /// Canvas frames of the given segments: an image reads frame 0, a video group frames [f, f + 2).
-fn read_frames(it: &MmItem, firsts: &[i64], dev: Device) -> Tensor {
+pub fn read_frames(it: &MmItem, firsts: &[i64], dev: Device) -> Tensor {
     use std::io::{Read, Seek, SeekFrom};
     let fb = (it.height * it.width * 3) as usize;
     let mut f = std::fs::File::open(&it.path).unwrap_or_else(|e| panic!("mm canvas {}: {e}", it.path.display()));

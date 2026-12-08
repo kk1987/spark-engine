@@ -562,6 +562,8 @@ impl Ple {
     }
 
     pub fn rows_at(&self, id: impl Fn(usize) -> i64, p0: usize, n: usize) -> Vec<i64> {
+        // salted image / video placeholders hash as their pad token (the reference passes input_ids)
+        let id = |i: usize| super::vision::vocab_id(id(i));
         let mut out = Vec::with_capacity(n * 16);
         for t in p0..p0 + n {
             let sh = |s: usize| if t >= s && (t - s..t).all(|i| id(i) != EOS) { id(t - s) } else { EOS };
@@ -637,7 +639,9 @@ pub struct Layer {
 
 pub enum LayerState {
     Gdn { s: Tensor, conv: Tensor },
-    Qsa { kc: Tensor, ks: Tensor, vc: Tensor, vs: Tensor, pooled: Tensor, ring: Tensor },
+    /// mtab / mctl: the sequence's mRoPE table [cap, 3] I32 and control [table rows, text delta] I32, shared by its QSA
+    /// layers (shallow clones; `Model::set_mrope`). mctl [0, 0]: the position is the token index (text-only prompts).
+    Qsa { kc: Tensor, ks: Tensor, vc: Tensor, vs: Tensor, pooled: Tensor, ring: Tensor, mtab: Tensor, mctl: Tensor },
 }
 
 pub struct KvPool {
@@ -811,6 +815,8 @@ impl Model {
         let dev = Device::Cuda(0);
         let mut states = Vec::with_capacity(self.n_layers);
         let mut qi = 0usize;
+        let mtab = Tensor::zeros([cap, 3], (Kind::Int, dev));
+        let mctl = Tensor::zeros([2], (Kind::Int, dev));
         for l in &self.layers {
             match l.attn {
                 Attn::Gdn(_) => states.push(LayerState::Gdn {
@@ -825,6 +831,8 @@ impl Model {
                         vs: pool.vs[qi].narrow(0, base, cap),
                         pooled: pool.pooled[qi].narrow(0, base / 4, cap / 4),
                         ring: Tensor::zeros([32, 128], (Kind::Float, dev)),
+                        mtab: mtab.shallow_clone(),
+                        mctl: mctl.shallow_clone(),
                     });
                     qi += 1;
                 }
@@ -869,11 +877,29 @@ impl Model {
                 LayerState::Qsa { ring, .. } => { let _ = ring.zero_(); }
             }
         }
+        self.clear_mrope(seq);
         let _ = seq.ple_win.zero_();
         seq.pos = 0;
         seq.tokens.clear();
         for p in &mut seq.pend_gdn { *p = None; }
         seq.pend_ple = None;
+    }
+
+    /// mRoPE of a multimodal prompt: `pos` [n][3] for the sequence's first n tokens and the delta of the text after them
+    /// (its position = token index - delta), as qwen::vision::rope_positions returns them.
+    pub fn set_mrope(&self, seq: &Seq, pos: &[[i32; 3]], delta: i64) {
+        let LayerState::Qsa { mtab, mctl, .. } = &seq.states[self.qsa_indices[0]] else { unreachable!() };
+        let n = pos.len() as i64;
+        assert!(n <= mtab.size()[0], "qwen4: mRoPE table of {n} rows in a store of {}", mtab.size()[0]);
+        let flat: Vec<i32> = pos.iter().flatten().copied().collect();
+        mtab.narrow(0, 0, n).copy_(&Tensor::from_slice(&flat).view([n, 3]));
+        mctl.shallow_clone().copy_(&Tensor::from_slice(&[n as i32, delta as i32]));
+    }
+
+    /// Text-only positions (the token index) for the sequence.
+    pub fn clear_mrope(&self, seq: &Seq) {
+        let LayerState::Qsa { mctl, .. } = &seq.states[self.qsa_indices[0]] else { unreachable!() };
+        let _ = mctl.shallow_clone().zero_();
     }
 
     /// Move the pending rows of the last uncommitted `step_dev` out of `seq` (for a captured verify / commit graph pair).
@@ -897,14 +923,14 @@ impl Model {
     /// pool the indexer keys, write the FP8 KV rows, select the top QSA_BUDGET tokens, attend over them into `out`.
     /// `mark(i)` runs after the prep (0), the selection (1) and the attention (2), for the profilers.
     fn qsa_rows(q: &Qsa, st: &LayerState, all: &Tensor, p0: &Tensor, out: &Tensor, mark: &mut dyn FnMut(usize)) {
-        let LayerState::Qsa { kc, ks, vc, vs, pooled, ring } = st else { unreachable!() };
+        let LayerState::Qsa { kc, ks, vc, vs, pooled, ring, mtab, mctl } = st else { unreachable!() };
         let t = all.size()[0];
         let [qp, kp, vp, ip] = qsa_split(all);
         let qq = emp(&[t, QSA_HQ, QSA_D], Kind::Float);
         let gate = emp(&[t, QSA_HQ, QSA_D], Kind::Float);
         let qi = emp(&[t, 4, 128], Kind::Float);
-        ffi::qsa_pool(ring, &ip, t, p0, &q.ikn, pooled, None, None);
-        ffi::qsa_prep(&qp, &kp, &vp, &ip, t, p0, &q.qn, &q.kn, &q.iqn, &qq, &gate, kc, ks, vc, vs, &qi, ring, None, None);
+        ffi::qsa_pool(ring, &ip, t, p0, &q.ikn, pooled, Some(mtab), Some(mctl));
+        ffi::qsa_prep(&qp, &kp, &vp, &ip, t, p0, &q.qn, &q.kn, &q.iqn, &qq, &gate, kc, ks, vc, vs, &qi, ring, Some(mtab), Some(mctl));
         let ld = pooled.size()[0];
         let sel = emp(&[t, SEL_LD], Kind::Int);
         let cnt = emp(&[t], Kind::Int);
@@ -1120,6 +1146,14 @@ impl Model {
     /// as `[5, N_tap, 2048] F32` (for seeding DFlash2 context KV).
     /// Returns `(last_logits [1, VOCAB] F32, Option<taps [5, N_tap, 2048] F32>)`.
     pub fn prefill(&self, seq: &mut Seq, ids: &[i64], tap_window: usize) -> (Tensor, Option<Tensor>) {
+        self.prefill_mm(seq, ids, tap_window, None)
+    }
+
+    /// `prefill` of a prompt piece that may hold salted image / video placeholders: their embedding rows come from the
+    /// vision tower (`mm`: the tower and the request's encoder state; segment positions are prompt positions, i.e. indices
+    /// into `seq.tokens` once prefilled). The sequence's mRoPE table must already cover the prompt (`set_mrope`).
+    pub fn prefill_mm(&self, seq: &mut Seq, ids: &[i64], tap_window: usize,
+                      mut mm: Option<(&super::vision::Vision, &mut super::vision::MmState)>) -> (Tensor, Option<Tensor>) {
         self.gdn_flush(seq);
         static PPROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let do_pprof = *PPROF.get_or_init(|| std::env::var("QWEN4_PREFILL_PROFILE").as_deref() == Ok("1"));
@@ -1161,9 +1195,18 @@ impl Model {
             let ple_dev = Tensor::from_slice(&ple_host).view([chunk_n as i64 * PLE_HEADS, PLE_W]).to_device(dev);
             pm(0, &mut pf, &mut t);
 
-            let ids_dev = Tensor::from_slice(chunk_ids).to_device(dev);
+            let vocab_ids: Vec<i64> = chunk_ids.iter().map(|&t| super::vision::vocab_id(t)).collect();
+            let ids_dev = Tensor::from_slice(&vocab_ids).to_device(dev);
             let use_bf16_pf = chunk_n as i64 > DEC_ROWS;
             let x = if use_bf16_pf { self.embed_stack_bf16(&ids_dev) } else { self.embed_stack(&ids_dev) };
+            if let Some((vis, st)) = mm.as_mut() {
+                if let Some((rows, emb)) = st.chunk_rows(vis, base, base + chunk_n) {
+                    let k = rows.len() as i64;
+                    let ri = Tensor::from_slice(&rows).to_device(dev);
+                    let src = emb.to_kind(x.kind()).unsqueeze(1).expand([k, H, D], false).contiguous();
+                    let _ = x.shallow_clone().index_copy_(0, &ri, &src);
+                }
+            }
             let n_subs = ((chunk_n as i64) + sub_sz - 1) / sub_sz;
             let pos_subs: Vec<Tensor> = (0..n_subs)
                 .map(|si| Tensor::from_slice(&[(p0 + si * sub_sz) as i32]).to_device(dev))
@@ -1238,16 +1281,16 @@ impl Model {
                                 o
                             }
                             Attn::Qsa(q) => {
-                                let LayerState::Qsa { kc, ks, vc, vs, pooled, ring } = &seq.states[l.idx] else { unreachable!() };
+                                let LayerState::Qsa { kc, ks, vc, vs, pooled, ring, mtab, mctl } = &seq.states[l.idx] else { unreachable!() };
                                 let all = q.qkv_idx.fwd_bf16_raw(&a_in);
                                 let [qp, kp, vp, ip] = qsa_split(&all);
                                 pm(5, &mut pf, &mut t);
                                 let qq = emp(&[m, QSA_HQ, QSA_D], Kind::Float);
                                 let gate = emp(&[m, QSA_HQ, QSA_D], Kind::Float);
                                 let qi = emp(&[m, 4, 128], Kind::Float);
-                                ffi::qsa_pool_bf16(ring, &ip, m, pos_sub, &q.ikn, pooled, None, None);
+                                ffi::qsa_pool_bf16(ring, &ip, m, pos_sub, &q.ikn, pooled, Some(mtab), Some(mctl));
                                 ffi::qsa_prep_bf16(&qp, &kp, &vp, &ip, m, pos_sub, &q.qn, &q.kn, &q.iqn,
-                                                   &qq, &gate, kc, ks, vc, vs, &qi, ring, None, None);
+                                                   &qq, &gate, kc, ks, vc, vs, &qi, ring, Some(mtab), Some(mctl));
                                 let ld = pooled.size()[0];
                                 let sel = emp(&[m, SEL_LD], Kind::Int);
                                 let cnt = emp(&[m], Kind::Int);
