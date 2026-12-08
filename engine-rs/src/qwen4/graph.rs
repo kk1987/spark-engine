@@ -394,6 +394,27 @@ pub fn cli_spec(model_dir: &Path, dflash_arg: &str, ids_csv: &str, max_new: usiz
         let _ = logits;
         let rows = std::env::var("QWEN4_LPROF_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(k + 1);
         let step_ids: Vec<i64> = (0..rows).map(|i| WARM_PROMPT[3] + i as i64).collect();   // any ids (k + 1 by default)
+        // QWEN4_LPROF_SEGS=n (> 1): n stores with the same prompt, stepped together through step_multi_dev (the batched
+        // decode's per-sequence segments: GDN / QSA / PLE), `rows` rows each
+        let nseg: usize = std::env::var("QWEN4_LPROF_SEGS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        if nseg > 1 {
+            assert!(nseg <= 8 && nseg * rows <= DEC_ROWS as usize, "qwen4: QWEN4_LPROF_SEGS={nseg} x {rows} rows");
+            let mpool = m.new_kv_pool(kv_cap * nseg as i64);
+            let mut ss: Vec<Seq> = (0..nseg).map(|i| m.new_seq_in(&mpool, i as i64 * kv_cap, kv_cap)).collect();
+            for s in ss.iter_mut() { let _ = m.prefill(s, &prompt, 0); }
+            let lens = vec![rows as i64; nseg];
+            for _ in 0..max_new.min(4) {
+                let ids: Vec<i64> = (0..nseg).flat_map(|_| step_ids.iter().copied()).collect();
+                let packed: Vec<u8> = ss.iter().flat_map(|s| m.ple.pack_for_seq(s, &step_ids)).collect();
+                let pos: Vec<i32> = ss.iter().map(|s| s.pos as i32).collect();
+                let (ids_dev, ple_dev) = (Tensor::from_slice(&ids).to_device(dev()), Tensor::from_slice(&packed).to_device(dev()));
+                let pos_dev = Tensor::from_slice(&pos).to_device(dev());
+                let mut refs: Vec<&mut Seq> = ss.iter_mut().collect();
+                let _ = m.step_multi_dev(&mut refs, &lens, &ids_dev, &ple_dev, &pos_dev, true, None, true);
+                for s in ss.iter_mut() { s.pos += rows as i64; s.tokens.extend_from_slice(&step_ids); }
+            }
+            return;
+        }
         for _ in 0..max_new.min(4) {
             let _ = m.step(&mut seq, &step_ids, true, None);
         }

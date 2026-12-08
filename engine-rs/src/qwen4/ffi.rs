@@ -73,6 +73,16 @@ extern "C" {
                            out_bf16: *mut c_void, st: St) -> i32;
     fn qwen4_qsa_select(qi: *const c_void, pooled: *const c_void, r: i32, pos0: *const c_void, scores: *mut c_void, ld: i32,
                         sel: *mut c_void, cnt: *mut c_void, sel_ld: i32, st: St) -> i32;
+    fn qwen4_qsa_segs_prep(qp: *const c_void, ldq: i64, kp: *const c_void, ldk: i64, vp: *const c_void, ldv: i64,
+                           ip: *const c_void, ldi: i64, r: i32, nseg: i32, r0: *const i32, t: *const i32, ld: *const i32,
+                           ptrs: *const *mut c_void, pos0s: *const c_void, qn: *const c_void, kn: *const c_void, iqn: *const c_void,
+                           ikn: *const c_void, q: *mut c_void, gate: *mut c_void, qi: *mut c_void, st: St) -> i32;
+    fn qwen4_qsa_segs_select(qi: *const c_void, r: i32, nseg: i32, r0: *const i32, t: *const i32, ld: *const i32,
+                             ptrs: *const *mut c_void, pos0s: *const c_void, scores: *mut c_void, lds: i64,
+                             sel: *mut c_void, cnt: *mut c_void, sel_ld: i32, st: St) -> i32;
+    fn qwen4_qsa_segs_attn(q: *const c_void, r: i32, nseg: i32, r0: *const i32, t: *const i32, ld: *const i32,
+                           ptrs: *const *mut c_void, pos0s: *const c_void, sel: *const c_void, cnt: *const c_void, sel_ld: i32,
+                           gate: *const c_void, part_ml: *mut c_void, part_acc: *mut c_void, splits: i32, out: *mut c_void, st: St) -> i32;
 
     // NVFP4 / FP8 / BF16 linear & MoE (qwen4_nvfp4.cu)
     fn qwen4_quant_nvfp4_bf16(w: *const c_void, n: i32, k: i32, scale2: f32, codes: *mut c_void, scales: *mut c_void, st: St) -> i32;
@@ -142,6 +152,24 @@ impl Segs {
         }
     }
     fn n(&self) -> i32 { self.r0.len() as i32 }
+}
+
+/// QSA segments of a batched decode / verify (`qwen4_qsa_segs_*`): rows `(r0, t)` per sequence and that sequence's QSA
+/// layer state `[kc, ks, vc, vs, pooled, ring, mtab, mctl]`.
+pub struct QsaSegs { r0: Vec<i32>, t: Vec<i32>, ld: Vec<i32>, ptrs: Vec<*mut c_void> }
+impl QsaSegs {
+    pub fn new(rows: &[(i64, i64)], states: &[[&Tensor; 8]]) -> Self {
+        assert!(!rows.is_empty() && rows.len() <= 8 && rows.len() == states.len());
+        QsaSegs {
+            r0: rows.iter().map(|r| r.0 as i32).collect(),
+            t: rows.iter().map(|r| r.1 as i32).collect(),
+            ld: states.iter().map(|s| s[4].size()[0] as i32).collect(),
+            ptrs: states.iter().flat_map(|s| s.iter().map(|t| t.data_ptr())).collect(),
+        }
+    }
+    fn n(&self) -> i32 { self.r0.len() as i32 }
+    /// The largest pooled-key count (`cap / 4`) of the segments: the scores row stride.
+    pub fn ld_max(&self) -> i64 { self.ld.iter().copied().max().unwrap_or(0) as i64 }
 }
 
 #[inline] fn st() -> St { unsafe { rs_current_stream() } }
@@ -282,6 +310,24 @@ pub fn qsa_pool_bf16(ring: &Tensor, ip: &Tensor, r: i64, pos0: &Tensor, ikn: &Te
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_select(qi: &Tensor, pooled: &Tensor, r: i64, pos0: &Tensor, scores: &Tensor, ld: i64, sel: &Tensor, cnt: &Tensor, sel_ld: i64) {
     ok(unsafe { qwen4_qsa_select(p(qi), p(pooled), r as i32, p(pos0), p(scores), ld as i32, p(sel), p(cnt), sel_ld as i32, st()) }, "qsa_select");
+}
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_segs_prep(qp: &Tensor, kp: &Tensor, vp: &Tensor, ip: &Tensor, r: i64, sg: &QsaSegs, pos0s: &Tensor,
+                     qn: &Tensor, kn: &Tensor, iqn: &Tensor, ikn: &Tensor, q: &Tensor, gate: &Tensor, qi: &Tensor) {
+    ok(unsafe { qwen4_qsa_segs_prep(p(qp), qp.stride()[0], p(kp), kp.stride()[0], p(vp), vp.stride()[0], p(ip), ip.stride()[0],
+                                    r as i32, sg.n(), sg.r0.as_ptr(), sg.t.as_ptr(), sg.ld.as_ptr(), sg.ptrs.as_ptr(), p(pos0s),
+                                    p(qn), p(kn), p(iqn), p(ikn), p(q), p(gate), p(qi), st()) }, "qsa_segs_prep");
+}
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_segs_select(qi: &Tensor, r: i64, sg: &QsaSegs, pos0s: &Tensor, scores: &Tensor, lds: i64, sel: &Tensor, cnt: &Tensor, sel_ld: i64) {
+    ok(unsafe { qwen4_qsa_segs_select(p(qi), r as i32, sg.n(), sg.r0.as_ptr(), sg.t.as_ptr(), sg.ld.as_ptr(), sg.ptrs.as_ptr(),
+                                      p(pos0s), p(scores), lds, p(sel), p(cnt), sel_ld as i32, st()) }, "qsa_segs_select");
+}
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_segs_attn(q: &Tensor, r: i64, sg: &QsaSegs, pos0s: &Tensor, sel: &Tensor, cnt: &Tensor, sel_ld: i64, gate: &Tensor,
+                     ml: &Tensor, acc: &Tensor, splits: i64, out: &Tensor) {
+    ok(unsafe { qwen4_qsa_segs_attn(p(q), r as i32, sg.n(), sg.r0.as_ptr(), sg.t.as_ptr(), sg.ld.as_ptr(), sg.ptrs.as_ptr(),
+                                    p(pos0s), p(sel), p(cnt), sel_ld as i32, p(gate), p(ml), p(acc), splits as i32, p(out), st()) }, "qsa_segs_attn");
 }
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_attn(q: &Tensor, r: i64, pos0: &Tensor, sel: Option<(&Tensor, &Tensor, i64)>,

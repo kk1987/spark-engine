@@ -55,6 +55,14 @@ pub fn gdn_fused_commit() -> bool {
     *V.get_or_init(|| std::env::var("QWEN4_GDN_FUSED_COMMIT").as_deref() != Ok("0"))
 }
 
+/// Batched decode / verify (several sequences in one `step_multi_dev`): run each QSA layer's pool / prep, selection and
+/// attention once over all sequences' rows (`qwen4_qsa_segs_*`) instead of once per sequence. Same per-row arithmetic, so
+/// the outputs should match bit for bit; `QWEN4_QSA_SEGS=0` keeps the per-sequence loop (for A/B checks).
+pub fn qsa_segs_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("QWEN4_QSA_SEGS").as_deref() != Ok("0"))
+}
+
 /// Target layers whose mixed attention input (`attn_mix`) is tapped for DFlash2 (config target_layer_ids + 1).
 pub const TAP_LAYERS: [usize; 5] = [20, 24, 28, 32, 36];
 
@@ -960,6 +968,45 @@ impl Model {
         mark(2);
     }
 
+    /// `qsa_rows` for several sequences at once (`rows[i]`: sequence `i`'s rows of `all` / `out`, `pos` [n] I32: their first
+    /// positions): one launch per kernel over all rows. Only for segments of 1..=8 rows (the per-sequence path's
+    /// score_dec / select2_cl kernels, so the same arithmetic) and at most DEC_ROWS rows; see `qsa_segs_ok`.
+    fn qsa_rows_multi(q: &Qsa, sts: &[&LayerState], rows: &[(i64, i64)], all: &Tensor, pos: &Tensor, out: &Tensor,
+                      mark: &mut dyn FnMut(usize)) {
+        let st8: Vec<[&Tensor; 8]> = sts.iter().map(|st| {
+            let LayerState::Qsa { kc, ks, vc, vs, pooled, ring, mtab, mctl } = st else { unreachable!() };
+            [kc, ks, vc, vs, pooled, ring, mtab, mctl]
+        }).collect();
+        let sg = ffi::QsaSegs::new(rows, &st8);
+        let t = all.size()[0];
+        assert!(pos.kind() == Kind::Int && pos.size()[0] >= rows.len() as i64 && pos.is_contiguous());
+        let [qp, kp, vp, ip] = qsa_split(all);
+        let qq = emp(&[t, QSA_HQ, QSA_D], Kind::Float);
+        let gate = emp(&[t, QSA_HQ, QSA_D], Kind::Float);
+        let qi = emp(&[t, 4, 128], Kind::Float);
+        ffi::qsa_segs_prep(&qp, &kp, &vp, &ip, t, &sg, pos, &q.qn, &q.kn, &q.iqn, &q.ikn, &qq, &gate, &qi);
+        let lds = sg.ld_max();
+        let sel = emp(&[t, SEL_LD], Kind::Int);
+        let cnt = emp(&[t], Kind::Int);
+        let scores = emp(&[t, lds], Kind::Float);
+        mark(0);
+        ffi::qsa_segs_select(&qi, t, &sg, pos, &scores, lds, &sel, &cnt, SEL_LD);
+        mark(1);
+        let ml = emp(&[t * QSA_HQ * QSA_SPLITS * 2], Kind::Float);
+        let acc = emp(&[t * QSA_HQ * QSA_SPLITS * QSA_D], Kind::Float);
+        ffi::qsa_segs_attn(&qq, t, &sg, pos, &sel, &cnt, SEL_LD, &gate, &ml, &acc, QSA_SPLITS, out);
+        mark(2);
+    }
+
+    /// Whether `qsa_rows_multi` takes this batched step: more than one sequence, each of 1..=8 rows, <= DEC_ROWS rows in
+    /// all, and a scores scratch [rows, largest cap / 4] of at most 32 MB (as `qsa_rows`' row blocks).
+    fn qsa_segs_ok(sts: &[&LayerState], rows: &[(i64, i64)]) -> bool {
+        if sts.len() < 2 || !qsa_segs_on() { return false; }
+        let r: i64 = rows.iter().map(|&(_, t)| t).sum();
+        let ld = sts.iter().map(|st| match st { LayerState::Qsa { pooled, .. } => pooled.size()[0], _ => unreachable!() }).max().unwrap_or(0);
+        r <= DEC_ROWS && rows.iter().all(|&(_, t)| (1..=8).contains(&t)) && r * ld <= (8 << 20)
+    }
+
     /// Single-layer attention + MLP HC mix (for decode/verify chains of <= DEC_ROWS rows).
     fn block_pend(
         l: &Layer,
@@ -1021,10 +1068,14 @@ impl Model {
                 let all = q.qkv_idx.fwd(&a_in);
                 mark(3, &mut prof, &mut t);
                 let out = emp(&[r, QSA_HQ * QSA_D], Kind::Float);
-                for (g_idx, (&(r0, t_len), st)) in rows.iter().zip(sts).enumerate() {
-                    let p0 = pos.narrow(0, g_idx as i64, 1);
-                    Self::qsa_rows(q, st, &all.narrow(0, r0, t_len), &p0, &out.narrow(0, r0, t_len),
-                                   &mut |i| mark([4, 8, 9][i], &mut prof, &mut t));
+                if Self::qsa_segs_ok(sts, rows) {
+                    Self::qsa_rows_multi(q, sts, rows, &all, pos, &out, &mut |i| mark([4, 8, 9][i], &mut prof, &mut t));
+                } else {
+                    for (g_idx, (&(r0, t_len), st)) in rows.iter().zip(sts).enumerate() {
+                        let p0 = pos.narrow(0, g_idx as i64, 1);
+                        Self::qsa_rows(q, st, &all.narrow(0, r0, t_len), &p0, &out.narrow(0, r0, t_len),
+                                       &mut |i| mark([4, 8, 9][i], &mut prof, &mut t));
+                    }
                 }
                 let o = q.o.fwd(&out);
                 mark(3, &mut prof, &mut t);

@@ -16,6 +16,7 @@
 #include <cfloat>
 #include <cstdlib>
 #include <cmath>
+#include <algorithm>
 
 namespace q4qsa {
 
@@ -61,22 +62,54 @@ __device__ __forceinline__ float warp_sum(float v)
 __device__ __forceinline__ float to_f32(float v) { return v; }
 __device__ __forceinline__ float to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
 
+// Batched decode / verify over several sequences (stores) in one launch per kernel: segment s owns the consecutive rows
+// r0[s] .. r0[s] + t[s] of every row-indexed buffer (projections, q, gate, qi, scores, sel, cnt, split-K partials, out),
+// sits at position pos0[s] + (r - r0[s]) and has its own KV cache / pooled keys / ring / mRoPE table. The per-row
+// arithmetic is the single-sequence kernels' (they share the row bodies below), so the results match one launch per
+// segment bit for bit.
+constexpr int MAXSEG = 8, SEG_ROWS = 8;
+struct QSegs
+{
+    int n;
+    int r0[MAXSEG], t[MAXSEG], ld[MAXSEG];   // first row, rows, pooled groups (cap / 4)
+    uint8_t* kc[MAXSEG];
+    float* ks[MAXSEG];
+    uint8_t* vc[MAXSEG];
+    float* vs[MAXSEG];
+    __nv_bfloat16* pooled[MAXSEG];
+    float* ring[MAXSEG];
+    const int* mtab[MAXSEG];
+    const int* mctl[MAXSEG];
+};
+
+// Segment fields by a runtime index through a select chain (as q4gdn::pick): indexing the by-value parameter array
+// directly would copy it to local memory.
+template <typename T> __device__ __forceinline__ T pk(const T (&a)[MAXSEG], int s)
+{
+    return s == 0 ? a[0] : s == 1 ? a[1] : s == 2 ? a[2] : s == 3 ? a[3] : s == 4 ? a[4] : s == 5 ? a[5] : s == 6 ? a[6] : a[7];
+}
+__device__ __forceinline__ int seg_of(const QSegs& sg, int r)
+{
+    int s = 0;
+    #pragma unroll
+    for (int i = 1; i < MAXSEG; ++i) if (i < sg.n && r >= sg.r0[i]) s = i;
+    return s;
+}
+
 // One warp per (row, head-slot): slots 0..15 q heads, 16..17 k heads, 18..21 indexer q heads, 22 raw idx key.
 // qp [R, 8192] InT, kp/vp [R, 512], ip [R, 640].
+// The work of one (row r, slot) warp at position pos; ring_row: the row is among its sequence's last RING rows.
 template <typename InT>
-__global__ __launch_bounds__(256) void prep_kernel(const InT* __restrict__ qp, int64_t ldq, const InT* __restrict__ kp, int64_t ldk,
-                            const InT* __restrict__ vp, int64_t ldv, const InT* __restrict__ ip, int64_t ldi, int R, const int* __restrict__ pos0p,
+__device__ __forceinline__ void prep_slot(const InT* __restrict__ qp, int64_t ldq, const InT* __restrict__ kp, int64_t ldk,
+                            const InT* __restrict__ vp, int64_t ldv, const InT* __restrict__ ip, int64_t ldi,
+                            int r, int slot, int pos, bool ring_row, int lane,
                             const __nv_bfloat16* __restrict__ qn, const __nv_bfloat16* __restrict__ kn,
                             const __nv_bfloat16* __restrict__ iqn,
                             float* __restrict__ q, float* __restrict__ gate,
                             uint8_t* __restrict__ kc, float* __restrict__ ksc, uint8_t* __restrict__ vc, float* __restrict__ vsc,
                             float* __restrict__ qi, float* __restrict__ ring,
-                            const int* __restrict__ mtab = nullptr, const int* __restrict__ mctl = nullptr)
+                            const int* __restrict__ mtab, const int* __restrict__ mctl)
 {
-    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
-    if (warp >= R * SLOTS) return;
-    const int pos0 = *pos0p;
-    int r = warp / SLOTS, slot = warp % SLOTS, pos = pos0 + r;
     if (slot < HQ + HK)
     {
         bool isq = slot < HQ;
@@ -142,7 +175,7 @@ __global__ __launch_bounds__(256) void prep_kernel(const InT* __restrict__ qp, i
         #pragma unroll
         for (int i = 0; i < 4; ++i) d[lane + 32 * i] = v[i];
     }
-    else if (r >= R - RING)       // the ring keeps the last RING positions (earlier rows would collide)
+    else if (ring_row)       // the ring keeps the last RING positions (earlier rows would collide)
     {
         const InT* src = ip + (int64_t) r * ldi + IH * ID;
         float* d = ring + (pos % RING) * ID;
@@ -151,15 +184,46 @@ __global__ __launch_bounds__(256) void prep_kernel(const InT* __restrict__ qp, i
     }
 }
 
-// For rows closing a 4-token group: pooled[g] = rope_{4g}(GemmaRMS(bf16(mean(raw 4g..4g+3)))) as bf16.
 template <typename InT>
-__global__ void pool_kernel(const float* __restrict__ ring, const InT* __restrict__ ip, int64_t ldi, int R, const int* __restrict__ pos0p,
-                            const __nv_bfloat16* __restrict__ ikn, __nv_bfloat16* __restrict__ pooled,
+__global__ __launch_bounds__(256) void prep_kernel(const InT* __restrict__ qp, int64_t ldq, const InT* __restrict__ kp, int64_t ldk,
+                            const InT* __restrict__ vp, int64_t ldv, const InT* __restrict__ ip, int64_t ldi, int R, const int* __restrict__ pos0p,
+                            const __nv_bfloat16* __restrict__ qn, const __nv_bfloat16* __restrict__ kn,
+                            const __nv_bfloat16* __restrict__ iqn,
+                            float* __restrict__ q, float* __restrict__ gate,
+                            uint8_t* __restrict__ kc, float* __restrict__ ksc, uint8_t* __restrict__ vc, float* __restrict__ vsc,
+                            float* __restrict__ qi, float* __restrict__ ring,
                             const int* __restrict__ mtab = nullptr, const int* __restrict__ mctl = nullptr)
 {
-    int r = blockIdx.x, lane = threadIdx.x;
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (warp >= R * SLOTS) return;
     const int pos0 = *pos0p;
-    int pos = pos0 + r;
+    int r = warp / SLOTS, slot = warp % SLOTS, pos = pos0 + r;
+    prep_slot<InT>(qp, ldq, kp, ldk, vp, ldv, ip, ldi, r, slot, pos, r >= R - RING, lane, qn, kn, iqn, q, gate,
+                   kc, ksc, vc, vsc, qi, ring, mtab, mctl);
+}
+
+// prep_kernel over the R rows of all segments (pos0s [nseg]: each segment's first position).
+__global__ __launch_bounds__(256) void prep_segs_kernel(const float* __restrict__ qp, int64_t ldq, const float* __restrict__ kp, int64_t ldk,
+                            const float* __restrict__ vp, int64_t ldv, const float* __restrict__ ip, int64_t ldi, int R,
+                            const QSegs sg, const int* __restrict__ pos0s,
+                            const __nv_bfloat16* __restrict__ qn, const __nv_bfloat16* __restrict__ kn,
+                            const __nv_bfloat16* __restrict__ iqn,
+                            float* __restrict__ q, float* __restrict__ gate, float* __restrict__ qi)
+{
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (warp >= R * SLOTS) return;
+    const int r = warp / SLOTS, slot = warp % SLOTS, s = seg_of(sg, r), lr = r - pk(sg.r0, s);
+    prep_slot<float>(qp, ldq, kp, ldk, vp, ldv, ip, ldi, r, slot, pos0s[s] + lr, lr >= pk(sg.t, s) - RING, lane, qn, kn, iqn, q, gate,
+                     pk(sg.kc, s), pk(sg.ks, s), pk(sg.vc, s), pk(sg.vs, s), qi, pk(sg.ring, s), pk(sg.mtab, s), pk(sg.mctl, s));
+}
+
+// For rows closing a 4-token group: pooled[g] = rope_{4g}(GemmaRMS(bf16(mean(raw 4g..4g+3)))) as bf16.
+// ip: the sequence's rows (row 0 at position pos0); pos: the row's position.
+template <typename InT>
+__device__ __forceinline__ void pool_row(const float* __restrict__ ring, const InT* __restrict__ ip, int64_t ldi, int pos0, int pos, int lane,
+                                         const __nv_bfloat16* __restrict__ ikn, __nv_bfloat16* __restrict__ pooled,
+                                         const int* __restrict__ mtab, const int* __restrict__ mctl)
+{
     if ((pos + 1) % 4) return;
     int g = pos / 4;
     float v[4];
@@ -184,6 +248,24 @@ __global__ void pool_kernel(const float* __restrict__ ring, const InT* __restric
     rope_pair(v[0], v[1], rope_pos(4 * g, lane % 3, mtab, mctl), lane);
     #pragma unroll
     for (int i = 0; i < 4; ++i) pooled[(int64_t) g * ID + lane + 32 * i] = __float2bfloat16(v[i]);
+}
+
+template <typename InT>
+__global__ void pool_kernel(const float* __restrict__ ring, const InT* __restrict__ ip, int64_t ldi, int R, const int* __restrict__ pos0p,
+                            const __nv_bfloat16* __restrict__ ikn, __nv_bfloat16* __restrict__ pooled,
+                            const int* __restrict__ mtab = nullptr, const int* __restrict__ mctl = nullptr)
+{
+    int r = blockIdx.x, lane = threadIdx.x;
+    const int pos0 = *pos0p;
+    pool_row<InT>(ring, ip, ldi, pos0, pos0 + r, lane, ikn, pooled, mtab, mctl);
+}
+
+__global__ void pool_segs_kernel(const float* __restrict__ ip, int64_t ldi, const QSegs sg, const int* __restrict__ pos0s,
+                                 const __nv_bfloat16* __restrict__ ikn)
+{
+    const int r = blockIdx.x, lane = threadIdx.x, s = seg_of(sg, r), r0 = pk(sg.r0, s), pos0 = pos0s[s];
+    pool_row<float>(pk(sg.ring, s), ip + (int64_t) r0 * ldi, ldi, pos0, pos0 + r - r0, lane, ikn, pk(sg.pooled, s),
+                    pk(sg.mtab, s), pk(sg.mctl, s));
 }
 
 // Split-K partials: grid (R, HK, splits of SPLIT_TOK selected tokens), (m, l, acc[256]) per (row, q head, split) to scratch,
@@ -213,8 +295,9 @@ __device__ __forceinline__ void split_h2(float a, float b, uint32_t& hi, uint32_
 }
 
 // Decode / verify split-K attention on tensor cores at ~fp32 accuracy (8 Q heads per KV head fit in rows 0..7 of m16).
-__global__ __launch_bounds__(128) void attn_tcp_kernel(
-    const float* __restrict__ q, int R, const int* __restrict__ pos0p, const int* __restrict__ sel, const int* __restrict__ cnt, int sel_ld,
+// The block (row r at position pos, kv head blockIdx.y, split blockIdx.z).
+__device__ __forceinline__ void attn_tcp_row(
+    const float* __restrict__ q, int r, int pos, const int* __restrict__ sel, const int* __restrict__ cnt, int sel_ld,
     const uint8_t* __restrict__ kc, const float* __restrict__ ksc, const uint8_t* __restrict__ vc, const float* __restrict__ vsc,
     float* __restrict__ part_ml, float* __restrict__ part_acc, int splits)
 {
@@ -223,9 +306,8 @@ __global__ __launch_bounds__(128) void attn_tcp_kernel(
     __shared__ float sS[8 * SP];
     __shared__ float sVs[TS], sKs[TS], sM[8], sL[8];
     __shared__ int sTok[TS];
-    const int r = blockIdx.x, kh = blockIdx.y, sp = blockIdx.z;
+    const int kh = blockIdx.y, sp = blockIdx.z;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, qr = lane >> 2, qc = (lane & 3) * 2;
-    const int pos = *pos0p + r;
     const int n = sel ? cnt[r] : pos + 1;
     const int t0 = sp * TS, nt = min(n, t0 + TS) - t0;
     if (nt <= 0)
@@ -348,6 +430,25 @@ __global__ __launch_bounds__(128) void attn_tcp_kernel(
         part_ml[pi * 2] = sM[tid];
         part_ml[pi * 2 + 1] = sL[tid];
     }
+}
+
+__global__ __launch_bounds__(128) void attn_tcp_kernel(
+    const float* __restrict__ q, int R, const int* __restrict__ pos0p, const int* __restrict__ sel, const int* __restrict__ cnt, int sel_ld,
+    const uint8_t* __restrict__ kc, const float* __restrict__ ksc, const uint8_t* __restrict__ vc, const float* __restrict__ vsc,
+    float* __restrict__ part_ml, float* __restrict__ part_acc, int splits)
+{
+    const int r = blockIdx.x;
+    attn_tcp_row(q, r, *pos0p + r, sel, cnt, sel_ld, kc, ksc, vc, vsc, part_ml, part_acc, splits);
+}
+
+// attn_tcp_kernel over the R rows of all segments: grid (R, HK, splits).
+__global__ __launch_bounds__(128) void attn_tcp_segs_kernel(
+    const float* __restrict__ q, const QSegs sg, const int* __restrict__ pos0s, const int* __restrict__ sel, const int* __restrict__ cnt,
+    int sel_ld, float* __restrict__ part_ml, float* __restrict__ part_acc, int splits)
+{
+    const int r = blockIdx.x, s = seg_of(sg, r);
+    attn_tcp_row(q, r, pos0s[s] + r - pk(sg.r0, s), sel, cnt, sel_ld, pk(sg.kc, s), pk(sg.ks, s), pk(sg.vc, s), pk(sg.vs, s),
+                 part_ml, part_acc, splits);
 }
 
 // Prefill attention, flash style (R > 16): one block of 128 threads per (row, kv head) walks the row's tokens in tiles of
@@ -594,18 +695,14 @@ __global__ __launch_bounds__(128) void score_tc_kernel(const float* __restrict__
 
 // Fast decode/verify indexer scoring (R <= 8): 1 warp per pooled group (32 lanes x 4 BF16s = 128 dims),
 // reads pooled once per group instead of running a 16-row MMA padded from R rows.
+// Scores of pooled group g (visible to the last row) for the R rows of one sequence; lds: the scores row stride.
 template <int RM>
-__global__ __launch_bounds__(128) void score_dec_kernel(const float* __restrict__ qi, const __nv_bfloat16* __restrict__ pooled, int R,
-                                                        const int* __restrict__ pos0p, int ld, float* __restrict__ scores)
+__device__ __forceinline__ void score_dec_group(const float* __restrict__ qi, const __nv_bfloat16* __restrict__ pooled, int R,
+                                                int pos0, int g, int lane, int64_t lds, float* __restrict__ scores)
 {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int g = blockIdx.x * 4 + warp;
-    const int pos0 = *pos0p;
-    const int vis_max = (pos0 + R) / 4;
-    if (g >= min(ld, vis_max)) return;
-    const uint2 pk = __ldg(reinterpret_cast<const uint2*>(pooled + (int64_t) g * ID + lane * 4));
-    const float2 k0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk.x));
-    const float2 k1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk.y));
+    const uint2 pkv = __ldg(reinterpret_cast<const uint2*>(pooled + (int64_t) g * ID + lane * 4));
+    const float2 k0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkv.x));
+    const float2 k1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkv.y));
     #pragma unroll
     for (int r = 0; r < RM; ++r)
     {
@@ -619,8 +716,36 @@ __global__ __launch_bounds__(128) void score_dec_kernel(const float* __restrict_
             float d = warp_sum(q4.x * k0.x + q4.y * k0.y + q4.z * k1.x + q4.w * k1.y);
             sc += fmaxf(d, 0.f);
         }
-        if (lane == 0) scores[(int64_t) r * ld + g] = sc * 0.08838834764831845f;
+        if (lane == 0) scores[(int64_t) r * lds + g] = sc * 0.08838834764831845f;
     }
+}
+
+template <int RM>
+__global__ __launch_bounds__(128) void score_dec_kernel(const float* __restrict__ qi, const __nv_bfloat16* __restrict__ pooled, int R,
+                                                        const int* __restrict__ pos0p, int ld, float* __restrict__ scores)
+{
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = blockIdx.x * 4 + warp;
+    const int pos0 = *pos0p;
+    const int vis_max = (pos0 + R) / 4;
+    if (g >= min(ld, vis_max)) return;
+    score_dec_group<RM>(qi, pooled, R, pos0, g, lane, ld, scores);
+}
+
+// score_dec_kernel per segment (grid (G, nseg), t[s] <= RM rows each): a grid-stride loop over the visible groups, so the
+// grid follows the context in use rather than the store's capacity (each group's sums are the same as above).
+template <int RM>
+__global__ __launch_bounds__(128) void score_dec_segs_kernel(const float* __restrict__ qi, const QSegs sg, const int* __restrict__ pos0s,
+                                                             int64_t lds, float* __restrict__ scores)
+{
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, s = blockIdx.y;
+    const int r0 = pk(sg.r0, s), R = pk(sg.t, s), pos0 = pos0s[s];
+    const int gmax = min(pk(sg.ld, s), (pos0 + R) / 4);
+    const __nv_bfloat16* pooled = pk(sg.pooled, s);
+    const float* q = qi + (int64_t) r0 * IH * ID;
+    float* sc = scores + (int64_t) r0 * lds;
+    for (int g = blockIdx.x * 4 + warp; g < gmax; g += gridDim.x * 4)
+        score_dec_group<RM>(q, pooled, R, pos0, g, lane, lds, sc);
 }
 
 __device__ __forceinline__ uint32_t okey(float f)
@@ -725,9 +850,8 @@ __global__ __launch_bounds__(1024) void select2_kernel(const float* __restrict__
 // path in rank 0.
 constexpr int SEL_CL = 8, SEL_KPT = 8;
 
-__global__ void __cluster_dims__(SEL_CL, 1, 1) __launch_bounds__(1024)
-select2_cl_kernel(const float* __restrict__ scores, int R, const int* __restrict__ pos0p, int ld,
-                  int* __restrict__ sel, int* __restrict__ cnt, int sel_ld)
+// The cluster of one row: scores sc, position pos, token list out, count *cntr.
+__device__ __forceinline__ void select2_cl_row(const float* __restrict__ sc, int pos, int* __restrict__ out, int* __restrict__ cntr)
 {
     namespace cg = cooperative_groups;
     constexpr int K = 512;
@@ -738,14 +862,12 @@ select2_cl_kernel(const float* __restrict__ scores, int R, const int* __restrict
     __shared__ int weq[32], wtk[32];
     cg::cluster_group cl = cg::this_cluster();
     const int rank = (int) cl.block_rank();
-    const int r = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int pos = *pos0p + r, vis = (pos + 1) / 4;
-    const float* sc = scores + (int64_t) r * ld;
-    int* out = sel + (int64_t) r * sel_ld;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int vis = (pos + 1) / 4;
     const int nj = (vis + SEL_CL * 1024 - 1) / (SEL_CL * 1024);   // 1024-group chunks per block
     if (vis <= K || nj > SEL_KPT)   // the same for the whole cluster: no block reaches a cluster barrier
     {
-        if (rank == 0) select2_row(sc, pos, out, cnt + r);
+        if (rank == 0) select2_row(sc, pos, out, cntr);
         return;
     }
     const int g_lo = rank * nj * 1024;
@@ -872,9 +994,26 @@ select2_cl_kernel(const float* __restrict__ scores, int R, const int* __restrict
     {
         // K groups are taken in all: the unpooled tail follows them
         for (int t = 4 * vis + tid; t <= pos; t += 1024) out[4 * K + t - 4 * vis] = t;
-        if (tid == 0) cnt[r] = 4 * K + (pos + 1 - 4 * vis);
+        if (tid == 0) *cntr = 4 * K + (pos + 1 - 4 * vis);
     }
     cl.sync();   // no block leaves while another may still read its blk_gt / blk_eq
+}
+
+__global__ void __cluster_dims__(SEL_CL, 1, 1) __launch_bounds__(1024)
+select2_cl_kernel(const float* __restrict__ scores, int R, const int* __restrict__ pos0p, int ld,
+                  int* __restrict__ sel, int* __restrict__ cnt, int sel_ld)
+{
+    const int r = blockIdx.y;
+    select2_cl_row(scores + (int64_t) r * ld, *pos0p + r, sel + (int64_t) r * sel_ld, cnt + r);
+}
+
+// select2_cl_kernel over the R rows of all segments: grid (SEL_CL, R), one cluster per row; lds: the scores row stride.
+__global__ void __cluster_dims__(SEL_CL, 1, 1) __launch_bounds__(1024)
+select2_cl_segs_kernel(const float* __restrict__ scores, int64_t lds, const QSegs sg, const int* __restrict__ pos0s,
+                       int* __restrict__ sel, int* __restrict__ cnt, int sel_ld)
+{
+    const int r = blockIdx.y, s = seg_of(sg, r);
+    select2_cl_row(scores + (int64_t) r * lds, pos0s[s] + r - pk(sg.r0, s), sel + (int64_t) r * sel_ld, cnt + r);
 }
 
 }  // namespace q4qsa
@@ -992,6 +1131,83 @@ int qwen4_qsa_select(const void* qi, const void* pooled, int R, const void* pos0
         q4qsa::select2_cl_kernel<<<dim3(q4qsa::SEL_CL, R), 1024, 0, st>>>((const float*) scores, R, (const int*) pos0, ld, (int*) sel, (int*) cnt, sel_ld);
     else
         q4qsa::select2_kernel<<<R, 1024, 0, st>>>((const float*) scores, R, (const int*) pos0, ld, (int*) sel, (int*) cnt, sel_ld);
+    return (int) cudaGetLastError();
+}
+
+// ---- batched decode / verify over several sequences (see q4qsa::QSegs) ----
+// nseg segments of t[s] (1..SEG_ROWS) consecutive rows from r0[s] (r0[0] = 0, R rows in all, R <= 16), ld[s] pooled
+// groups each; ptrs[8 * s + 0..8) = kc, ks, vc, vs, pooled, ring, mtab, mctl of segment s; pos0s [nseg] I32 on the
+// device. The calls run the single-sequence kernels' work for all segments in one launch each: pool + prep, score +
+// select, attention + combine.
+static int qsa_segs_fill(q4qsa::QSegs& sg, int R, int nseg, const int* r0, const int* t, const int* ld, void* const* ptrs)
+{
+    if (nseg < 1 || nseg > q4qsa::MAXSEG || R < 1 || R > 16) return -1;
+    sg = q4qsa::QSegs{};
+    sg.n = nseg;
+    int next = 0;
+    for (int s = 0; s < nseg; ++s)
+    {
+        if (r0[s] != next || t[s] < 1 || t[s] > q4qsa::SEG_ROWS || ld[s] < 1) return -1;
+        next += t[s];
+        sg.r0[s] = r0[s]; sg.t[s] = t[s]; sg.ld[s] = ld[s];
+        void* const* p = ptrs + 8 * s;
+        sg.kc[s] = (uint8_t*) p[0]; sg.ks[s] = (float*) p[1]; sg.vc[s] = (uint8_t*) p[2]; sg.vs[s] = (float*) p[3];
+        sg.pooled[s] = (__nv_bfloat16*) p[4]; sg.ring[s] = (float*) p[5];
+        sg.mtab[s] = (const int*) p[6]; sg.mctl[s] = (const int*) p[7];
+    }
+    return next == R ? 0 : -1;
+}
+
+int qwen4_qsa_segs_prep(const void* qp, int64_t ldq, const void* kp, int64_t ldk, const void* vp, int64_t ldv,
+                        const void* ip, int64_t ldi, int R, int nseg, const int* r0, const int* t, const int* ld, void* const* ptrs,
+                        const void* pos0s, const void* qn, const void* kn, const void* iqn, const void* ikn,
+                        void* q, void* gate, void* qi, cudaStream_t st)
+{
+    q4qsa::QSegs sg;
+    if (qsa_segs_fill(sg, R, nseg, r0, t, ld, ptrs)) return -1;
+    q4_rope_init(st);
+    // pool before prep, as for one sequence: pool reads ring rows that prep then overwrites
+    q4qsa::pool_segs_kernel<<<R, 32, 0, st>>>((const float*) ip, ldi, sg, (const int*) pos0s, (const __nv_bfloat16*) ikn);
+    int warps = R * q4qsa::SLOTS, threads = 256;
+    q4qsa::prep_segs_kernel<<<(warps * 32 + threads - 1) / threads, threads, 0, st>>>(
+        (const float*) qp, ldq, (const float*) kp, ldk, (const float*) vp, ldv, (const float*) ip, ldi, R, sg, (const int*) pos0s,
+        (const __nv_bfloat16*) qn, (const __nv_bfloat16*) kn, (const __nv_bfloat16*) iqn, (float*) q, (float*) gate, (float*) qi);
+    return (int) cudaGetLastError();
+}
+
+// scores [R, lds] F32 (lds >= every ld[s]), sel [R, sel_ld] / cnt [R] I32.
+int qwen4_qsa_segs_select(const void* qi, int R, int nseg, const int* r0, const int* t, const int* ld, void* const* ptrs,
+                          const void* pos0s, void* scores, int64_t lds, void* sel, void* cnt, int sel_ld, cudaStream_t st)
+{
+    q4qsa::QSegs sg;
+    if (qsa_segs_fill(sg, R, nseg, r0, t, ld, ptrs)) return -1;
+    int tmax = 0, ldmax = 0;
+    for (int s = 0; s < nseg; ++s) { tmax = t[s] > tmax ? t[s] : tmax; ldmax = ld[s] > ldmax ? ld[s] : ldmax; }
+    if (lds < ldmax) return -1;
+    // 256 blocks (1024 warps) per segment walk the visible groups; at most what the largest store could need
+    const int gx = std::min((ldmax + 3) / 4, 256);
+    const dim3 sgrid(gx, nseg);
+    if (tmax <= 4)
+        q4qsa::score_dec_segs_kernel<4><<<sgrid, 128, 0, st>>>((const float*) qi, sg, (const int*) pos0s, lds, (float*) scores);
+    else
+        q4qsa::score_dec_segs_kernel<8><<<sgrid, 128, 0, st>>>((const float*) qi, sg, (const int*) pos0s, lds, (float*) scores);
+    q4qsa::select2_cl_segs_kernel<<<dim3(q4qsa::SEL_CL, R), 1024, 0, st>>>(
+        (const float*) scores, lds, sg, (const int*) pos0s, (int*) sel, (int*) cnt, sel_ld);
+    return (int) cudaGetLastError();
+}
+
+// part_ml [R * 16 * splits * 2] / part_acc [R * 16 * splits * 256] F32 scratch, out [R, 16 * 256] F32.
+int qwen4_qsa_segs_attn(const void* q, int R, int nseg, const int* r0, const int* t, const int* ld, void* const* ptrs,
+                        const void* pos0s, const void* sel, const void* cnt, int sel_ld, const void* gate,
+                        void* part_ml, void* part_acc, int splits, void* out, cudaStream_t st)
+{
+    q4qsa::QSegs sg;
+    if (qsa_segs_fill(sg, R, nseg, r0, t, ld, ptrs)) return -1;
+    q4qsa::attn_tcp_segs_kernel<<<dim3(R, q4qsa::HK, splits), 128, 0, st>>>(
+        (const float*) q, sg, (const int*) pos0s, (const int*) sel, (const int*) cnt, sel_ld,
+        (float*) part_ml, (float*) part_acc, splits);
+    q4qsa::attn_combine_kernel<<<R * q4qsa::HQ, q4qsa::D, 0, st>>>(
+        (const float*) part_ml, (const float*) part_acc, (const float*) gate, (float*) out, splits);
     return (int) cudaGetLastError();
 }
 
