@@ -303,9 +303,16 @@ pub fn serve(dir: &Path, socket: &Path) {
         for mask in 1..1usize << n_stores {
             if mask.count_ones() < 2 { continue; }
             let members: Vec<usize> = (0..n_stores).filter(|i| mask >> i & 1 == 1).collect();
-            let (mut seqs, decs): (Vec<&mut Seq>, Vec<&Q4Decoder>) = stores.iter_mut().enumerate()
-                .filter(|(si, _)| mask >> si & 1 == 1).map(|(_, st)| (&mut st.seq, &st.dec)).unzip();
-            batch[mask] = Some(BatchDecoder::capture(&m, &mut seqs, &decs, members, eff_k));
+            let mut seqs: Vec<&mut Seq> = Vec::with_capacity(members.len());
+            let mut decs: Vec<&Q4Decoder> = Vec::with_capacity(members.len());
+            let mut sts: Vec<&DfState> = Vec::with_capacity(members.len());
+            for st in stores.iter_mut().enumerate().filter(|(si, _)| mask >> si & 1 == 1).map(|(_, st)| st) {
+                seqs.push(&mut st.seq);
+                decs.push(&st.dec);
+                sts.push(st.df_st.as_ref().expect("DFlash2 state"));
+            }
+            let d = df.as_ref().expect("eff_k > 0 requires DFlash2");
+            batch[mask] = Some(BatchDecoder::capture(&m, d, &mut seqs, &decs, &sts, members, eff_k));
         }
         eprintln!("[qwen4-serve] batched decode: {} store sets captured in {:.1}s", (1usize << n_stores) - n_stores - 1,
                   tb.elapsed().as_secs_f64());

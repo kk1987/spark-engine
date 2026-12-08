@@ -62,15 +62,16 @@ __global__ __launch_bounds__(256) void rmsnorm_kernel(const float* __restrict__ 
 }
 
 // Per-head plain RMSNorm (128 dims, eps=1e-6) + full 128-dim NeoX RoPE (pairs (i, i+64)) -> BF16
-// pos0_dev: device int[1]; row r uses position (*pos0_dev) + r.
+// pos_dev: device int[R / seg]; the rows are R / seg segments of seg rows each, and row r uses position
+// pos_dev[r / seg] + r % seg (seg = R: one sequence, row r at *pos_dev + r).
 __global__ __launch_bounds__(256) void head_norm_rope_kernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ w,
-                                                             const int* __restrict__ pos0_dev, __nv_bfloat16* __restrict__ out,
-                                                             int R, int heads)
+                                                             const int* __restrict__ pos_dev, __nv_bfloat16* __restrict__ out,
+                                                             int R, int heads, int seg)
 {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (warp >= R * heads) return;
     int r = warp / heads, h = warp % heads;
-    int pos = *pos0_dev + r;
+    int pos = pos_dev[r / seg] + r % seg;
     const float* src = x + ((int64_t) r * heads + h) * HD;
     float a0 = src[lane], a1 = src[lane + 32], b0 = src[lane + 64], b1 = src[lane + 96];
     float ss = warp_sum(a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1);
@@ -90,12 +91,13 @@ __global__ __launch_bounds__(256) void head_norm_rope_kernel(const float* __rest
 }
 
 // Write n rows of K, V [n, HK, HD] bf16 into sliding-window ring [WIN, HK, HD] bf16 at meta = [ctx_len, ring_start]
-// and update meta in place (if update_meta != 0).
+// (meta is advanced separately, kv_meta_advance_kernel). Only the first min(n, *n_dev) rows are written when n_dev is set
+// (a batched round absorbs all k + 1 tap rows but commits only the accepted ones).
 __global__ void kv_append_kernel(const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
                                  __nv_bfloat16* __restrict__ ck, __nv_bfloat16* __restrict__ cv,
-                                 int* __restrict__ meta, int n, int max_n)
+                                 int* __restrict__ meta, int n, int max_n, const int* __restrict__ n_dev)
 {
-    int actual_n = max_n > 0 ? min(n, max_n) : n;
+    int actual_n = n_dev ? min(n, *n_dev) : (max_n > 0 ? min(n, max_n) : n);
     int len = meta[0], start = meta[1];
     int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     int64_t total = (int64_t) actual_n * HK * HD;
@@ -126,9 +128,10 @@ __global__ void kv_meta_advance_kernel(int* __restrict__ meta, const int* __rest
 }
 
 // Causal 2-tap block-local dynamic grouped conv:
-// delta [R, 2, 2, 128] f32 (side, tap, group), base [2, 2, 2048] bf16 (side, tap, c)
+// delta [R, 2, 2, 128] f32 (side, tap, group), base [2, 2, 2048] bf16 (side, tap, c).
+// The rows are R / seg independent blocks of seg rows: the first row of each block has no predecessor.
 __global__ void conv_kernel(const float* __restrict__ x, const float* __restrict__ delta,
-                            const __nv_bfloat16* __restrict__ base, int side, float* __restrict__ out, int R)
+                            const __nv_bfloat16* __restrict__ base, int side, float* __restrict__ out, int R, int seg)
 {
     int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (int64_t) R * D) return;
@@ -136,7 +139,7 @@ __global__ void conv_kernel(const float* __restrict__ x, const float* __restrict
     float w0 = __bfloat162float(base[((int64_t) side * 2 + 0) * D + c]) + delta[((int64_t) r * 4 + side * 2 + 0) * CONV_G + g];
     float w1 = __bfloat162float(base[((int64_t) side * 2 + 1) * D + c]) + delta[((int64_t) r * 4 + side * 2 + 1) * CONV_G + g];
     float cur = x[idx];
-    float prev = r > 0 ? x[(int64_t) (r - 1) * D + c] : 0.f;
+    float prev = (r % seg) > 0 ? x[(int64_t) (r - 1) * D + c] : 0.f;
     out[idx] = w0 * cur + w1 * prev;
 }
 
@@ -251,7 +254,8 @@ __global__ __launch_bounds__(256) void attn_kernel(
     }
 }
 
-// Greedy selector lattice walk over n_slots (1..7): 1 block of 16 warps (512 threads, 1 warp per candidate k=0..15).
+// Greedy selector lattice walk over n_slots (1..7): 1 block of 16 warps (512 threads, 1 warp per candidate k=0..15) per
+// sequence; block bi walks slots [bi * n_slots, (bi + 1) * n_slots) from anchor_dev[bi].
 __global__ __launch_bounds__(512) void selector_walk_kernel(
     const float* __restrict__ unary, const int64_t* __restrict__ ids, const float* __restrict__ gate,
     const __nv_bfloat16* __restrict__ pred, const __nv_bfloat16* __restrict__ succ,
@@ -259,8 +263,13 @@ __global__ __launch_bounds__(512) void selector_walk_kernel(
 {
     __shared__ float sc[SEL_K];
     __shared__ int64_t cur_pred;
+    const int bi = blockIdx.x;
+    unary += (int64_t) bi * n_slots * SEL_K;
+    ids += (int64_t) bi * n_slots * SEL_K;
+    gate += (int64_t) bi * n_slots * SEL_R;
+    out_tokens += (int64_t) bi * n_slots;
     int k = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (threadIdx.x == 0) cur_pred = *anchor_dev;
+    if (threadIdx.x == 0) cur_pred = anchor_dev[bi];
     __syncthreads();
     for (int p = 0; p < n_slots; ++p)
     {
@@ -431,20 +440,21 @@ int qwen4_df_rmsnorm(const void* x, const void* res_in, const void* w, void* out
     return (int) cudaGetLastError();
 }
 
-int qwen4_df_head_norm_rope(const void* x, const void* w, const void* pos0_dev, void* out, int R, int heads, cudaStream_t st)
+int qwen4_df_head_norm_rope(const void* x, const void* w, const void* pos_dev, void* out, int R, int heads, int seg, cudaStream_t st)
 {
     q4_df_rope_init(st);
     int warps = R * heads;
     q4df::head_norm_rope_kernel<<<(warps * 32 + 255) / 256, 256, 0, st>>>(
-        (const float*) x, (const __nv_bfloat16*) w, (const int*) pos0_dev, (__nv_bfloat16*) out, R, heads);
+        (const float*) x, (const __nv_bfloat16*) w, (const int*) pos_dev, (__nv_bfloat16*) out, R, heads, seg);
     return (int) cudaGetLastError();
 }
 
-int qwen4_df_kv_append(const void* k, const void* v, void* ck, void* cv, void* meta, int n, cudaStream_t st)
+int qwen4_df_kv_append(const void* k, const void* v, void* ck, void* cv, void* meta, int n, const void* n_dev, cudaStream_t st)
 {
     int64_t total = (int64_t) n * q4df::HK * q4df::HD;
     q4df::kv_append_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, st>>>(
-        (const __nv_bfloat16*) k, (const __nv_bfloat16*) v, (__nv_bfloat16*) ck, (__nv_bfloat16*) cv, (int*) meta, n, 0);
+        (const __nv_bfloat16*) k, (const __nv_bfloat16*) v, (__nv_bfloat16*) ck, (__nv_bfloat16*) cv, (int*) meta, n, 0,
+        (const int*) n_dev);
     return (int) cudaGetLastError();
 }
 
@@ -454,11 +464,11 @@ int qwen4_df_kv_advance(void* meta, const void* n_dev, int n_const, cudaStream_t
     return (int) cudaGetLastError();
 }
 
-int qwen4_df_conv(const void* x, const void* delta, const void* base, int side, void* out, int R, cudaStream_t st)
+int qwen4_df_conv(const void* x, const void* delta, const void* base, int side, void* out, int R, int seg, cudaStream_t st)
 {
     int64_t total = (int64_t) R * q4df::D;
     q4df::conv_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, st>>>(
-        (const float*) x, (const float*) delta, (const __nv_bfloat16*) base, side, (float*) out, R);
+        (const float*) x, (const float*) delta, (const __nv_bfloat16*) base, side, (float*) out, R, seg);
     return (int) cudaGetLastError();
 }
 
@@ -472,9 +482,9 @@ int qwen4_df_attn(const void* q, const void* ck, const void* cv, const void* bk,
 }
 
 int qwen4_df_selector(const void* unary, const void* ids, const void* gate, const void* pred, const void* succ,
-                      const void* anchor_dev, void* out_tokens, int n_slots, cudaStream_t st)
+                      const void* anchor_dev, void* out_tokens, int n_slots, int nseg, cudaStream_t st)
 {
-    q4df::selector_walk_kernel<<<1, 512, 0, st>>>(
+    q4df::selector_walk_kernel<<<nseg, 512, 0, st>>>(
         (const float*) unary, (const int64_t*) ids, (const float*) gate,
         (const __nv_bfloat16*) pred, (const __nv_bfloat16*) succ,
         (const int64_t*) anchor_dev, (int64_t*) out_tokens, n_slots);
