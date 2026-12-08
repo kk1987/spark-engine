@@ -1,6 +1,6 @@
 //! CUDA-graph decoder for Qwen4-35B-A3B (no-spec single-token graph and DFlash2 speculative graphs).
 use super::dflash::{DFlash, DfState};
-use super::model::{Model, Seq, D, PLE_HEADS, PLE_W, TAP_LAYERS, WARM_PROMPT};
+use super::model::{Model, Seq, D, DEC_ROWS, PLE_HEADS, PLE_W, TAP_LAYERS, WARM_PROMPT};
 use super::spec::{self, SampleParams};
 use crate::tp::graph;
 use std::path::Path;
@@ -121,8 +121,8 @@ impl Q4Decoder {
         Vec::<i64>::try_from(self.df_out.as_ref().unwrap().to_device(Device::Cpu)).unwrap()
     }
 
-    /// The verify graph's tap rows `[5, k + 1, 2048]` (what this store's absorb graphs read; a batched verify copies its
-    /// rows of the batch's taps here).
+    /// The verify graph's tap rows `[5, k + 1, 2048]` (what this store's absorb graphs read; a batched verify without a
+    /// batched drafter graph copies its rows of the batch's taps here).
     pub fn taps(&self) -> &Tensor { self._taps_buf.as_ref().expect("taps: k >= 1") }
 
     /// The DFlash2 half of a round after a batched verify and commit (`BatchDecoder`): absorb the first `n_commit` tap
@@ -198,20 +198,27 @@ impl Q4Decoder {
     }
 }
 
-/// Batched verify + commit graphs for one set of stores (2..=8 sequences, each `k + 1` rows): one target pass over all
-/// their rows, then each store's own absorb / propose graphs (`Q4Decoder::absorb_propose`). Bound to the stores' states,
-/// so one is captured per set of stores that decode together.
+/// Batched verify + commit + DFlash2 graphs for one set of stores (2..=8 sequences, each `k + 1` rows): one target pass
+/// over all their rows, the commit, then one drafter pass that absorbs every store's committed tap rows and proposes
+/// every store's next drafts (`DFlash::absorb_propose_batch_dev`, while its `b * (k + 1)` rows fit the decode kernels;
+/// else each store's own absorb / propose graphs, `Q4Decoder::absorb_propose`). Bound to the stores' states, so one is
+/// captured per set of stores that decode together.
 pub struct BatchDecoder {
     pub k: usize,
     pub members: Vec<usize>, // store indices, in row order
     verify_g: graph::Owned,
     commit_g: graph::Owned,
     ids_buf: Tensor,   // [b * (k + 1)] I64
-    pos_buf: Tensor,   // [b] I32
+    pos_buf: Tensor,   // [b] I32: verify positions (also the absorb RoPE starts)
     ple_buf: Tensor,   // [b * (k + 1) * 16, 128] U8
-    nd_buf: Tensor,    // [b] I32
+    ctl_buf: Tensor,   // [2 * b] I64: committed rows, then next anchors (one H2D per round; the commit graph unpacks it)
+    _nd_buf: Tensor,   // [b] I32: committed rows (from ctl_buf)
     logits: Tensor,    // [b * (k + 1), VOCAB] F32
     _taps: Tensor,     // [5, b * (k + 1), 2048] F32
+    // batched DFlash2 graph (None: per-store absorb / propose)
+    draft_g: Option<graph::Owned>,
+    df_out: Option<Tensor>, // [b * k] I64
+    _df_keep: Vec<Tensor>,  // anchors [b] I64, propose positions [b] I32, block ids [b * (k + 1)] I64
     _pend_keep: Vec<Tensor>,
 }
 
@@ -219,40 +226,68 @@ pub struct BatchDecoder {
 pub struct RoundOut { pub accepted: usize, pub emitted: Vec<i64>, pub drafts: Vec<i64> }
 
 impl BatchDecoder {
-    /// Capture for `members` (store indices into `seqs` / `decs`, in row order). The stores' own `Q4Decoder`s must be
-    /// captured already (their tap buffers are the copy targets) and the warm-up has run. Resets the members' states.
-    pub fn capture(m: &Model, seqs: &mut [&mut Seq], decs: &[&Q4Decoder], members: Vec<usize>, k: usize) -> Self {
-        assert!(k >= 1 && members.len() >= 2 && members.len() == seqs.len() && seqs.len() == decs.len());
+    /// Capture for `members` (store indices into `seqs` / `decs` / `sts`, in row order). The stores' own `Q4Decoder`s
+    /// must be captured already (without the batched drafter graph their tap buffers are the copy targets) and the
+    /// warm-up has run. Resets the members' states.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture(m: &Model, df: &DFlash, seqs: &mut [&mut Seq], decs: &[&Q4Decoder], sts: &[&DfState], members: Vec<usize>,
+                   k: usize) -> Self {
+        assert!(k >= 1 && members.len() >= 2 && members.len() == seqs.len() && seqs.len() == decs.len() && decs.len() == sts.len());
         let b = members.len() as i64;
         let r = (k + 1) as i64;
+        // the drafter's batched rows must stay on the decode GEMVs (more would switch to the BF16 prefill matmuls, and
+        // the per-store graphs are the tested path there)
+        let batched_draft = b * r <= DEC_ROWS;
         let ids_buf = Tensor::zeros([b * r], (Kind::Int64, dev()));
         let pos_buf = Tensor::zeros([b], (Kind::Int, dev()));
         let ple_buf = Tensor::zeros([b * r * PLE_HEADS, PLE_W], (Kind::Uint8, dev()));
+        let ctl_buf = Tensor::ones([2 * b], (Kind::Int64, dev()));
         let nd_buf = Tensor::ones([b], (Kind::Int, dev()));
         let taps = Tensor::zeros([TAP_LAYERS.len() as i64, b * r, D], (Kind::Float, dev()));
         let lens = vec![r; b as usize];
         let (verify_g, logits) = capture_shared(|| {
             let lg = m.step_multi_dev(seqs, &lens, &ids_buf, &ple_buf, &pos_buf, false, Some(&taps), false);
-            for (i, d) in decs.iter().enumerate() {
-                d.taps().shallow_clone().copy_(&taps.narrow(1, i as i64 * r, r));
+            if !batched_draft {
+                for (i, d) in decs.iter().enumerate() {
+                    d.taps().shallow_clone().copy_(&taps.narrow(1, i as i64 * r, r));
+                }
             }
             lg
         });
         let (commit_g, ()) = capture_shared(|| {
+            nd_buf.shallow_clone().copy_(&ctl_buf.narrow(0, 0, b));
             for (i, s) in seqs.iter_mut().enumerate() {
                 m.commit_dev(s, r, Some(&nd_buf.narrow(0, i as i64, 1)));
             }
         });
+        let (draft_g, df_out, _df_keep) = if batched_draft {
+            let anchors = Tensor::zeros([b], (Kind::Int64, dev()));
+            let ppos = Tensor::zeros([b], (Kind::Int, dev()));
+            let blk_ids = Tensor::full([b * r], df.mask_id, (Kind::Int64, dev()));
+            let (g, out) = capture_shared(|| {
+                // pos_buf still holds the verify positions: the absorb RoPE starts, and + committed rows the propose ones
+                anchors.shallow_clone().copy_(&ctl_buf.narrow(0, b, b));
+                ppos.shallow_clone().copy_(&(&pos_buf + &nd_buf));
+                df.absorb_propose_batch_dev(m, sts, &taps, &pos_buf, &nd_buf, &blk_ids, &anchors, &ppos, k)
+            });
+            (Some(g), Some(out), vec![anchors, ppos, blk_ids])
+        } else {
+            (None, None, vec![])
+        };
         let mut _pend_keep = Vec::new();
         for s in seqs.iter_mut() {
             _pend_keep.extend(m.take_pending(s));
             m.reset(s);
         }
-        BatchDecoder { k, members, verify_g, commit_g, ids_buf, pos_buf, ple_buf, nd_buf, logits, _taps: taps, _pend_keep }
+        for st in sts {
+            st.reset();
+        }
+        BatchDecoder { k, members, verify_g, commit_g, ids_buf, pos_buf, ple_buf, ctl_buf, _nd_buf: nd_buf, logits, _taps: taps,
+                       draft_g, df_out, _df_keep, _pend_keep }
     }
 
     /// One speculative round for every member: `anchors[i]` + `drafts[i]` verified in one pass, each sampled with its own
-    /// parameters, the accepted rows committed, then each store's DFlash2 absorb / propose.
+    /// parameters, the accepted rows committed, then every store's DFlash2 absorb / propose.
     pub fn round(&self, m: &Model, seqs: &mut [&mut Seq], decs: &[&Q4Decoder], anchors: &[i64], drafts: &[Vec<i64>],
                  params: &[SampleParams]) -> Vec<RoundOut> {
         let k = self.k;
@@ -283,29 +318,37 @@ impl BatchDecoder {
         sync(&mut ts);
 
         let mut res = Vec::with_capacity(b);
-        let mut nd = Vec::with_capacity(b);
+        let mut ctl = vec![0i64; 2 * b];   // committed rows, then next anchors
         for i in 0..b {
             let lg = self.logits.narrow(0, (i * r) as i64, r as i64);
             let (acc, emitted) = spec::verify_drafts(&lg, &drafts[i], params[i], (seqs[i].pos + 1) as u64);
-            nd.push((acc + 1) as i32);
+            ctl[i] = (acc + 1) as i64;
+            ctl[b + i] = *emitted.last().unwrap();
             res.push((acc, emitted));
         }
         sync(&mut ts);
-        put(&self.nd_buf, &Tensor::from_slice(&nd).to_device(dev()));
+        put(&self.ctl_buf, &Tensor::from_slice(&ctl).to_device(dev()));
         self.commit_g.replay();
         sync(&mut ts);
 
+        // the batched drafter graph reads pos_buf (verify positions) and ctl_buf; one D2H for every store's drafts
+        let all_drafts: Option<Vec<i64>> = self.draft_g.as_ref().map(|g| {
+            g.replay();
+            Vec::try_from(self.df_out.as_ref().unwrap().to_device(Device::Cpu)).unwrap()
+        });
         let mut out = Vec::with_capacity(b);
         for (i, (acc, emitted)) in res.into_iter().enumerate() {
             let n_commit = acc + 1;
             let s = &mut seqs[i];
-            let next_anchor = *emitted.last().unwrap();
             let verify_pos = s.pos;
             let next_pos = s.pos + n_commit as i64;
             let start = i * r;
             s.tokens.extend_from_slice(&ids[start..start + n_commit]);
             s.pos = next_pos;
-            let next = decs[i].absorb_propose(n_commit, verify_pos, next_anchor, next_pos);
+            let next = match &all_drafts {
+                Some(d) => d[i * k..(i + 1) * k].to_vec(),
+                None => decs[i].absorb_propose(n_commit, verify_pos, ctl[b + i], next_pos),
+            };
             out.push(RoundOut { accepted: acc, emitted, drafts: next });
         }
         sync(&mut ts);

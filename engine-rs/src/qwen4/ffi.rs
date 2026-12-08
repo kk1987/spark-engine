@@ -113,14 +113,14 @@ extern "C" {
 
     // DFlash2 (qwen4_dflash.cu)
     fn qwen4_df_rmsnorm(x: *const c_void, res_in: *const c_void, w: *const c_void, out: *mut c_void, res_out: *mut c_void, r: i32, d: i32, st: St) -> i32;
-    fn qwen4_df_head_norm_rope(x: *const c_void, w: *const c_void, pos0_dev: *const c_void, out: *mut c_void, r: i32, heads: i32, st: St) -> i32;
-    fn qwen4_df_kv_append(k: *const c_void, v: *const c_void, ck: *mut c_void, cv: *mut c_void, meta: *mut c_void, n: i32, st: St) -> i32;
+    fn qwen4_df_head_norm_rope(x: *const c_void, w: *const c_void, pos_dev: *const c_void, out: *mut c_void, r: i32, heads: i32, seg: i32, st: St) -> i32;
+    fn qwen4_df_kv_append(k: *const c_void, v: *const c_void, ck: *mut c_void, cv: *mut c_void, meta: *mut c_void, n: i32, n_dev: *const c_void, st: St) -> i32;
     fn qwen4_df_kv_advance(meta: *mut c_void, n_dev: *const c_void, n_const: i32, st: St) -> i32;
-    fn qwen4_df_conv(x: *const c_void, delta: *const c_void, base: *const c_void, side: i32, out: *mut c_void, r: i32, st: St) -> i32;
+    fn qwen4_df_conv(x: *const c_void, delta: *const c_void, base: *const c_void, side: i32, out: *mut c_void, r: i32, seg: i32, st: St) -> i32;
     fn qwen4_df_attn(q: *const c_void, ck: *const c_void, cv: *const c_void, bk: *const c_void, bv: *const c_void,
                      meta: *const c_void, out: *mut c_void, n: i32, st: St) -> i32;
     fn qwen4_df_selector(unary: *const c_void, ids: *const c_void, gate: *const c_void, pred: *const c_void, succ: *const c_void,
-                         anchor_dev: *const c_void, out_tokens: *mut c_void, n_slots: i32, st: St) -> i32;
+                         anchor_dev: *const c_void, out_tokens: *mut c_void, n_slots: i32, nseg: i32, st: St) -> i32;
     fn qwen4_df_topk16(logits: *const c_void, r: i32, v: i32, part_val: *mut c_void, part_id: *mut c_void,
                        out_val: *mut c_void, out_id: *mut c_void, st: St) -> i32;
 }
@@ -378,17 +378,25 @@ pub fn moe_experts_nvfp4_bf16(x_bf16: &Tensor, r: i64, idx: &Tensor, rw: &Tensor
 pub fn df_rmsnorm(x: &Tensor, res_in: Option<&Tensor>, w: &Tensor, out: &Tensor, res_out: Option<&Tensor>, r: i64, d: i64) {
     ok(unsafe { qwen4_df_rmsnorm(p(x), opt(res_in), p(w), p(out), opt(res_out), r as i32, d as i32, st()) }, "df_rmsnorm");
 }
-pub fn df_head_norm_rope(x: &Tensor, w: &Tensor, pos0_dev: &Tensor, out: &Tensor, r: i64, heads: i64) {
-    ok(unsafe { qwen4_df_head_norm_rope(p(x), p(w), p(pos0_dev), p(out), r as i32, heads as i32, st()) }, "df_head_norm_rope");
+/// `r` rows in segments of `seg` rows (`r % seg == 0`); segment i starts at RoPE position `pos_dev[i]` (I32).
+#[allow(clippy::too_many_arguments)]
+pub fn df_head_norm_rope(x: &Tensor, w: &Tensor, pos_dev: &Tensor, out: &Tensor, r: i64, heads: i64, seg: i64) {
+    assert!(seg >= 1 && r % seg == 0 && pos_dev.numel() as i64 >= r / seg, "df_head_norm_rope: {r} rows, segments of {seg}");
+    ok(unsafe { qwen4_df_head_norm_rope(p(x), p(w), p(pos_dev), p(out), r as i32, heads as i32, seg as i32, st()) }, "df_head_norm_rope");
 }
-pub fn df_kv_append(k: &Tensor, v: &Tensor, ck: &Tensor, cv: &Tensor, meta: &Tensor, n: i64) {
-    ok(unsafe { qwen4_df_kv_append(p(k), p(v), p(ck), p(cv), p(meta), n as i32, st()) }, "df_kv_append");
+/// Writes `n` rows, or only the first `min(n, *n_dev)` when `n_dev` (I32 [1]) is given.
+#[allow(clippy::too_many_arguments)]
+pub fn df_kv_append(k: &Tensor, v: &Tensor, ck: &Tensor, cv: &Tensor, meta: &Tensor, n: i64, n_dev: Option<&Tensor>) {
+    ok(unsafe { qwen4_df_kv_append(p(k), p(v), p(ck), p(cv), p(meta), n as i32, opt(n_dev), st()) }, "df_kv_append");
 }
 pub fn df_kv_advance(meta: &Tensor, n_dev: Option<&Tensor>, n_const: i64) {
     ok(unsafe { qwen4_df_kv_advance(p(meta), opt(n_dev), n_const as i32, st()) }, "df_kv_advance");
 }
-pub fn df_conv(x: &Tensor, delta: &Tensor, base: &Tensor, side: i32, out: &Tensor, r: i64) {
-    ok(unsafe { qwen4_df_conv(p(x), p(delta), p(base), side, p(out), r as i32, st()) }, "df_conv");
+/// `r` rows in independent causal blocks of `seg` rows (`r % seg == 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn df_conv(x: &Tensor, delta: &Tensor, base: &Tensor, side: i32, out: &Tensor, r: i64, seg: i64) {
+    assert!(seg >= 1 && r % seg == 0, "df_conv: {r} rows, segments of {seg}");
+    ok(unsafe { qwen4_df_conv(p(x), p(delta), p(base), side, p(out), r as i32, seg as i32, st()) }, "df_conv");
 }
 #[allow(clippy::too_many_arguments)]
 pub fn df_attn(q: &Tensor, ck: &Tensor, cv: &Tensor, bk: &Tensor, bv: &Tensor, meta: &Tensor, out: &Tensor, n: i64) {
@@ -396,8 +404,8 @@ pub fn df_attn(q: &Tensor, ck: &Tensor, cv: &Tensor, bk: &Tensor, bv: &Tensor, m
 }
 #[allow(clippy::too_many_arguments)]
 pub fn df_selector(unary: &Tensor, ids: &Tensor, gate: &Tensor, pred: &Tensor, succ: &Tensor,
-                   anchor_dev: &Tensor, out_tokens: &Tensor, n_slots: i64) {
-    ok(unsafe { qwen4_df_selector(p(unary), p(ids), p(gate), p(pred), p(succ), p(anchor_dev), p(out_tokens), n_slots as i32, st()) }, "df_selector");
+                   anchor_dev: &Tensor, out_tokens: &Tensor, n_slots: i64, nseg: i64) {
+    ok(unsafe { qwen4_df_selector(p(unary), p(ids), p(gate), p(pred), p(succ), p(anchor_dev), p(out_tokens), n_slots as i32, nseg as i32, st()) }, "df_selector");
 }
 pub fn df_topk16(logits: &Tensor, r: i64, v: i64, part_val: &Tensor, part_id: &Tensor, out_val: &Tensor, out_id: &Tensor) {
     ok(unsafe { qwen4_df_topk16(p(logits), r as i32, v as i32, p(part_val), p(part_id), p(out_val), p(out_id), st()) }, "df_topk16");

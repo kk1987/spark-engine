@@ -162,9 +162,9 @@ impl DFlash {
         for (li, layer) in self.layers.iter().enumerate() {
             let kr = layer.k.fwd(&ctx);
             let kb = emp(&[n, DF_HK, DF_HD], Kind::BFloat16);
-            ffi::df_head_norm_rope(&kr, &layer.k_norm, pos0_dev, &kb, n, DF_HK);
+            ffi::df_head_norm_rope(&kr, &layer.k_norm, pos0_dev, &kb, n, DF_HK, n);
             let vb = layer.v.fwd(&ctx).to_kind(Kind::BFloat16).contiguous().view([n, DF_HK, DF_HD]);
-            ffi::df_kv_append(&kb, &vb, &st.ck[li], &st.cv[li], &st.meta, n);
+            ffi::df_kv_append(&kb, &vb, &st.ck[li], &st.cv[li], &st.meta, n, None);
         }
         ffi::df_kv_advance(&st.meta, None, n);
     }
@@ -181,9 +181,80 @@ impl DFlash {
         pos0_dev: &Tensor,
         k: usize,
     ) -> Tensor {
+        self.propose_segs(m, &[st], blk_ids, anchor_dev, pos0_dev, k)
+    }
+
+    /// The batched half of a `BatchDecoder` round for `b = sts.len()` sequences: absorb the round's tap rows into each
+    /// sequence's context KV, then propose the next `k` drafts of every sequence in one pass over the drafter weights.
+    /// - `taps` `[5, b * (k + 1), 2048]` F32: sequence i's verify rows at `[i * (k + 1), (i + 1) * (k + 1))`, verified at
+    ///   RoPE positions `vpos_dev[i]..` (`[b]` I32). All k + 1 rows go through the drafter (fixed shapes, so one graph
+    ///   serves every acceptance pattern), but only the first `nd_dev[i]` (`[b]` I32, the committed rows) enter the KV.
+    /// - `blk_ids` `[b * (k + 1)]` I64 pre-filled with mask_id; slot 0 of each block is set from `anchors_dev` `[b]` I64.
+    /// - `ppos_dev` `[b]` I32: each sequence's propose position (verify position + committed rows).
+    ///
+    /// Returns `out_tokens [b * k]` I64 on device (sequence i's drafts at `[i * k, (i + 1) * k)`). CUDA-graph safe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn absorb_propose_batch_dev(
+        &self,
+        m: &Model,
+        sts: &[&DfState],
+        taps: &Tensor,
+        vpos_dev: &Tensor,
+        nd_dev: &Tensor,
+        blk_ids: &Tensor,
+        anchors_dev: &Tensor,
+        ppos_dev: &Tensor,
+        k: usize,
+    ) -> Tensor {
+        let b = sts.len() as i64;
+        let r = (k + 1) as i64;
+        let n = b * r;
+        assert!(b >= 1 && taps.size() == [TAP_LAYERS.len() as i64, n, D], "absorb_propose_batch_dev: taps {:?}", taps.size());
+        // absorb: [5, n, 2048] -> [n, 5, 2048] -> [n, 10240]
+        let cat = taps.transpose(0, 1).contiguous().view([n, 5 * D]);
+        let h = self.fc.fwd(&cat);
+        let ctx = emp(&[n, D], Kind::Float);
+        ffi::df_rmsnorm(&h, None, &self.hidden_norm, &ctx, None, n, D);
+        for (li, layer) in self.layers.iter().enumerate() {
+            let kr = layer.k.fwd(&ctx);
+            let kb = emp(&[n, DF_HK, DF_HD], Kind::BFloat16);
+            ffi::df_head_norm_rope(&kr, &layer.k_norm, vpos_dev, &kb, n, DF_HK, r);
+            let vb = layer.v.fwd(&ctx).to_kind(Kind::BFloat16).contiguous().view([n, DF_HK, DF_HD]);
+            for (i, st) in sts.iter().enumerate() {
+                let i = i as i64;
+                ffi::df_kv_append(&kb.narrow(0, i * r, r), &vb.narrow(0, i * r, r), &st.ck[li], &st.cv[li], &st.meta, r,
+                                  Some(&nd_dev.narrow(0, i, 1)));
+            }
+        }
+        // after every layer's append (they all write at the old meta), before propose attention reads it
+        for (i, st) in sts.iter().enumerate() {
+            ffi::df_kv_advance(&st.meta, Some(&nd_dev.narrow(0, i as i64, 1)), 0);
+        }
+        self.propose_segs(m, sts, blk_ids, anchors_dev, ppos_dev, k)
+    }
+
+    /// Propose `k` drafts for each of `sts.len()` sequences whose `k + 1`-row blocks are stacked in `blk_ids`
+    /// (`propose_dev` for one; `absorb_propose_batch_dev`).
+    #[allow(clippy::too_many_arguments)]
+    fn propose_segs(
+        &self,
+        m: &Model,
+        sts: &[&DfState],
+        blk_ids: &Tensor,
+        anchors_dev: &Tensor,
+        pos_dev: &Tensor,
+        k: usize,
+    ) -> Tensor {
         assert!(k >= 1 && k < self.block_size, "qwen4: DFlash2 proposes 1..={} tokens, asked for {k}", self.block_size - 1);
-        let n = (k + 1) as i64;
-        blk_ids.narrow(0, 0, 1).copy_(anchor_dev);
+        let nseg = sts.len() as i64;
+        let r = (k + 1) as i64;
+        let n = nseg * r;
+        assert!(nseg >= 1 && blk_ids.size() == [n] && anchors_dev.size() == [nseg], "propose_segs: {nseg} blocks of {r}");
+        if nseg == 1 {
+            blk_ids.narrow(0, 0, 1).copy_(anchors_dev);
+        } else {
+            blk_ids.view([nseg, r]).select(1, 0).copy_(anchors_dev);
+        }
         let mut x = m.embed.index_select(0, blk_ids).to_kind(Kind::Float).contiguous();
         let xn = emp(&[n, D], Kind::Float);
         let xc = emp(&[n, D], Kind::Float);
@@ -199,32 +270,43 @@ impl DFlash {
         for (li, layer) in self.layers.iter().enumerate() {
             ffi::df_rmsnorm(&x, None, &layer.in_norm, &xn, None, n, D);
             let da = layer.attn_conv.proj.fwd(&xn);
-            ffi::df_conv(&xn, &da, &layer.attn_conv.base, 0, &xc, n);
+            ffi::df_conv(&xn, &da, &layer.attn_conv.base, 0, &xc, n, r);
 
             let qr = layer.q.fwd(&xc);
             let kr = layer.k.fwd(&xc);
             let vb = layer.v.fwd(&xc).to_kind(Kind::BFloat16).contiguous().view([n, DF_HK, DF_HD]);
-            ffi::df_head_norm_rope(&qr, &layer.q_norm, pos0_dev, &q_bf, n, DF_HQ);
-            ffi::df_head_norm_rope(&kr, &layer.k_norm, pos0_dev, &k_bf, n, DF_HK);
-            ffi::df_attn(&q_bf, &st.ck[li], &st.cv[li], &k_bf, &vb, &st.meta, &attn_out, n);
+            ffi::df_head_norm_rope(&qr, &layer.q_norm, pos_dev, &q_bf, n, DF_HQ, r);
+            ffi::df_head_norm_rope(&kr, &layer.k_norm, pos_dev, &k_bf, n, DF_HK, r);
+            if nseg == 1 {
+                let st = sts[0];
+                ffi::df_attn(&q_bf, &st.ck[li], &st.cv[li], &k_bf, &vb, &st.meta, &attn_out, n);
+            } else {
+                // one launch per sequence: each reads its own context ring and its own block rows
+                for (i, st) in sts.iter().enumerate() {
+                    let rows = |t: &Tensor| t.narrow(0, i as i64 * r, r);
+                    ffi::df_attn(&rows(&q_bf), &st.ck[li], &st.cv[li], &rows(&k_bf), &rows(&vb), &st.meta, &rows(&attn_out), r);
+                }
+            }
             let ao = layer.o.fwd(&attn_out);
-            ffi::df_conv(&ao, &da, &layer.attn_conv.base, 1, &ao_c, n);
+            ffi::df_conv(&ao, &da, &layer.attn_conv.base, 1, &ao_c, n, r);
 
             ffi::df_rmsnorm(&ao_c, Some(&x), &layer.post_norm, &xn2, Some(&x_res), n, D);
             let dm = layer.mlp_conv.proj.fwd(&xn2);
-            ffi::df_conv(&xn2, &dm, &layer.mlp_conv.base, 0, &xm, n);
+            ffi::df_conv(&xn2, &dm, &layer.mlp_conv.base, 0, &xm, n, r);
             let gg = layer.gate.fwd(&xm);
             let uu = layer.up.fwd(&xm);
             let mh = emp(&[n, gg.size()[1]], Kind::Float);
             ffi::moe_silu_mul(&gg, &uu, &mh);
             let mo = layer.down.fwd(&mh);
-            ffi::df_conv(&mo, &dm, &layer.mlp_conv.base, 1, &mo_c, n);
+            ffi::df_conv(&mo, &dm, &layer.mlp_conv.base, 1, &mo_c, n, r);
             x = &x_res + &mo_c;
         }
 
-        let k_i64 = k as i64;
+        // slots 1..=k of every block
+        let k_i64 = nseg * k as i64;
+        let slots = if nseg == 1 { x.narrow(0, 1, k_i64) } else { x.view([nseg, r, D]).narrow(1, 1, k as i64).contiguous() };
         let h_slots = emp(&[k_i64, D], Kind::Float);
-        ffi::df_rmsnorm(&x.narrow(0, 1, k_i64), None, &self.final_norm, &h_slots, None, k_i64, D);
+        ffi::df_rmsnorm(&slots, None, &self.final_norm, &h_slots, None, k_i64, D);
         let logits = self.draft_head.fwd(&h_slots);
         let vocab = logits.size()[1];
         let chunks = (vocab + 2047) / 2048;
@@ -235,7 +317,7 @@ impl DFlash {
         ffi::df_topk16(&logits, k_i64, vocab, &part_val, &part_id, &unary, &ids);
         let gate = self.sel_hidden.fwd(&h_slots);
         let out_tokens = emp(&[k_i64], Kind::Int64);
-        ffi::df_selector(&unary, &ids, &gate, &self.sel_pred, &self.sel_succ, anchor_dev, &out_tokens, k_i64);
+        ffi::df_selector(&unary, &ids, &gate, &self.sel_pred, &self.sel_succ, anchors_dev, &out_tokens, k as i64, nseg);
         out_tokens
     }
 }
