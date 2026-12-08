@@ -1137,6 +1137,7 @@ def make_handler(app):
                 if include_usage:
                     u = dict(base)
                     u["choices"], u["usage"] = [], usage
+                    u["spark_timing"] = timing         # the engine's timings, as glm53_timing of a non-stream response
                     self._sse(u)
                 self._sse("[DONE]")
             except ApiError as e:

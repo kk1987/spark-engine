@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Spark</title>
+<link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/web/app.css">
+<script defer src="/web/common.js"></script>
+<script defer src="/web/chat.js"></script>
+</head>
+<body>
+<header class="header">
+  <button class="btn ghost icon menu-btn" id="menu-btn" type="button" data-i18n-title="chat.chats" aria-expanded="false">
+    <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="brand" href="/"><img src="/web/favicon.svg" alt="">Spark <span class="brand-sub" data-i18n="app.sub">Local inference</span></a>
+  <nav><a href="/" aria-current="page" data-i18n="nav.chat">Chat</a><a href="/monitor" data-i18n="nav.monitor">Monitor</a></nav>
+  <span class="spacer"></span>
+  <span class="model-name" id="model-name"></span>
+  <a class="engine-pill" id="engine-pill" href="/monitor"><span class="dot" id="engine-dot"></span><span class="engine-text" id="engine-text">…</span></a>
+  <button class="btn ghost" id="lang-btn" type="button" data-i18n="lang.toggle">中文</button>
+  <button class="btn ghost icon" id="key-btn" type="button" data-i18n-title="key.button">
+    <svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3M16 7l3 3M14 9l2 2"/></svg></button>
+</header>
+<div class="chat-app" id="chat-app">
+  <aside class="sidebar" id="sidebar" data-i18n-title="chat.chats">
+    <div class="sidebar-head">
+      <button class="btn primary" id="new-btn" type="button" data-i18n="chat.new">New chat</button>
+    </div>
+    <div class="conv-list" id="conv-list"></div>
+  </aside>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+  <main class="chat-main">
+    <div class="chat-scroll" id="chat-scroll">
+      <div class="chat" id="chat"></div>
+    </div>
+    <div class="composer-wrap">
+      <form class="composer" id="composer" autocomplete="off">
+        <div class="thumbs" id="thumbs" hidden></div>
+        <textarea id="input" rows="1" data-i18n-ph="composer.placeholder"></textarea>
+        <div class="composer-bar">
+          <button class="btn ghost icon" id="attach-btn" type="button" data-i18n-title="composer.attach">
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg></button>
+          <input type="file" id="file-input" accept="image/*" multiple hidden>
+          <button class="btn ghost icon" id="settings-btn" type="button" data-i18n-title="composer.settings" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
+          <span class="effort-chip" id="effort-chip"></span>
+          <span class="spacer"></span>
+          <button class="btn" id="stop-btn" type="button" hidden data-i18n="composer.stop">Stop</button>
+          <button class="btn primary" id="send-btn" type="submit" data-i18n="composer.send">Send</button>
+        </div>
+        <div class="popover" id="settings" hidden>
+          <label><span data-i18n="set.effort">Reasoning effort</span>
+            <div class="seg" id="effort-seg">
+              <button type="button" data-v="off" data-i18n="effort.off">off</button>
+              <button type="button" data-v="low" data-i18n="effort.low">low</button>
+              <button type="button" data-v="high" data-i18n="effort.high">high</button>
+              <button type="button" data-v="xhigh" data-i18n="effort.xhigh">xhigh</button>
+            </div></label>
+          <label><span data-i18n="set.temp">Temperature</span>
+            <input class="input" id="set-temp" type="number" min="0" max="2" step="0.05" inputmode="decimal" data-i18n-ph="set.default"></label>
+          <label><span data-i18n="set.maxTokens">Max tokens</span>
+            <input class="input" id="set-max" type="number" min="1" step="1" inputmode="numeric" data-i18n-ph="set.default"></label>
+          <label><span data-i18n="set.system">System prompt</span>
+            <textarea class="input" id="set-system"></textarea></label>
+        </div>
+      </form>
+    </div>
+  </main>
+</div>
+</body>
+</html>

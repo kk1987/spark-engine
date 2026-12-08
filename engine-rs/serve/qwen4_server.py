@@ -10,8 +10,11 @@ Reuses openai_server.py (HTTP, SSE, metrics, stop strings, reasoning split) and 
 - top_p and top_k go to the engine alongside temperature and seed (top_k 0 or -1: off)
 - reasoning_effort: none/off -> thinking off; minimal/low -> low; medium/high -> high (default); xhigh/max -> xhigh
 - the qwen3_coder tool-call format of Qwen3.8 (qwen_server.QwenToolCalls)
+- images / videos (--vision on; the engine needs QWEN4_VISION=1): the official encoder renders each media part as
+  <|vision_start|><|image_pad|><|vision_end|>; the pad becomes the salted run the engine fills from the canvas
+  (mm_qwen.expand with the official processors' geometry, mm_qwen4)
 """
-import importlib.util, json, math, os, sys
+import importlib.util, json, math, os, sys, time
 from pathlib import Path
 
 import jinja2
@@ -19,6 +22,8 @@ from jinja2.ext import Extension
 from tokenizers import Tokenizer
 import openai_server as o
 from qwen_server import QwenToolCalls
+if o.media_mod is not None:
+    import mm_qwen4                       # noqa: F401  (Qwen4 geometry over mm_qwen, which qwen_server imported)
 
 
 class _GenerationExt(Extension):
@@ -94,6 +99,7 @@ class Qwen4App(o.App):
             args.model_dir = str(d / "tokenizer-compat")
         super().__init__(args)
         self.enc = _encoder(d, Path(args.model_dir) / "tokenizer.json")
+        self.enc_tok = getattr(self.enc, "tok", None) or _SegTok(Path(args.model_dir) / "tokenizer.json")
         print(f"[qwen4-server] prompts: {'encoding_qwen4.py' if self.enc else 'compat chat template (no encoding_qwen4.py)'}", flush=True)
         self.default_temperature = float(os.environ.get("QWEN4_DEFAULT_TEMPERATURE", "1.0"))
         self.default_top_p = float(os.environ.get("QWEN4_DEFAULT_TOP_P", "0.95"))
@@ -113,16 +119,66 @@ class Qwen4App(o.App):
         samp["top_k"] = max(samp["top_k"], 0)
         return mx, stops, stop_ids, samp
 
+    def _content4(self, content, k, media):
+        """Message content for the encoder: text as is; parts as {"type": "text"} (input_text too) and media parts as
+        {"type": "image" | "video", "_mm": i} (the encoder renders a pad for them; `_mm` survives its message normalization,
+        so the pads' media order can be read back), the media collected into `media`."""
+        if isinstance(content, dict):
+            content = [content]
+        if content is None or isinstance(content, str) or not isinstance(content, list):
+            return self._text(content)
+        parts = []
+        for p in content:
+            if isinstance(p, str):
+                parts.append({"type": "text", "text": p})
+                continue
+            if not isinstance(p, dict):
+                raise o.ApiError(400, f"messages[{k}]: content parts must be objects or strings", param="messages")
+            t = p.get("type")
+            kind = o.media_mod.part_kind(p) if o.media_mod is not None else None
+            if t in ("text", "input_text"):
+                parts.append({"type": "text", "text": p.get("text", "")})
+            elif kind in ("image", "video") or t in ("image", "image_url", "video", "video_url", "input_image", "input_video"):
+                if self.media is None:
+                    raise o.ApiError(400, "image/video input is disabled on this server (--vision off)", param="messages")
+                parts.append({"type": kind, "_mm": len(media)})
+                media.append(p)
+            elif t in ("audio", "audio_url", "input_audio"):
+                raise o.ApiError(400, "this model has no audio encoder; audio input is not supported", param="messages")
+            else:
+                raise o.ApiError(400, f"content part type {t!r} is not supported", param="messages")
+        if not any(p["type"] != "text" for p in parts):
+            return "".join(p["text"] for p in parts)      # text-only parts render as the joined string
+        return parts
+
+    def _media_prompt(self, ids, reasoning, messages, media, preserve, body):
+        """The encoder's ids with one pad per media part -> (engine ids with salted runs, reasoning, media specs, plain
+        ids): media in the order of the encoder's own message view (as the official processor harvests them), loaded and
+        resized (mm.Media, mm_qwen4 geometry) and expanded (mm_qwen.expand)."""
+        t0 = time.time()
+        order = [p["_mm"] for m in self.enc.normalize_messages(messages, preserve_thinking=preserve)
+                 for p in (m.get("content") if isinstance(m.get("content"), list) else []) if isinstance(p, dict) and "_mm" in p]
+        n_pads = sum(1 for t in ids if t in (o.media_mod.IMAGE_TOKEN, o.media_mod.VIDEO_TOKEN))
+        if sorted(order) != list(range(len(media))) or n_pads != len(media):
+            raise o.ApiError(400, f"the encoder rendered {n_pads} media placeholders for {len(media)} media parts", param="messages")
+        items = self._load_media([media[i] for i in order], body)
+        try:
+            ids, specs, plain = o.media_mod.expand(ids, items, lambda t: self.enc_tok.tokenize_segment(t, allow_special=True))
+        except o.media_mod.MediaError as e:
+            raise o.ApiError(e.code, e.message, param="messages")
+        specs[0]["prep_ms"] = (time.time() - t0) * 1000     # fetch + decode + canvas (cached items: lookup only)
+        return ids, reasoning, specs, plain
+
     def chat_prompt(self, body):
         msgs = body.get("messages")
         if not isinstance(msgs, list) or not msgs:
             raise o.ApiError(400, "messages must be a non-empty list", param="messages")
-        messages = []
-        for m in msgs:
+        messages, media = [], []
+        for k, m in enumerate(msgs):
             if not isinstance(m, dict):
                 raise o.ApiError(400, "each message must be an object", param="messages")
             mm = dict(m)
-            mm["content"] = self._text(m.get("content"))
+            mm["content"] = self._content4(m.get("content"), k, media)
             if mm.get("tool_calls"):
                 calls = []
                 for tc in mm["tool_calls"]:
@@ -167,7 +223,11 @@ class Qwen4App(o.App):
                 raise o.ApiError(400, f"prompt encoding error: {e}", param="messages")
             ids = self.enc.to_tokens(segs)
             reasoning = bool(segs) and segs[-1].text.endswith(o.THINK_OPEN)
-            return ids, reasoning, [], ids
+            if not media:
+                return ids, reasoning, [], ids
+            return self._media_prompt(ids, reasoning, messages, media, kwargs.get("preserve_thinking", True), body)
+        if media:
+            raise o.ApiError(400, "image/video input needs the checkpoint's encoding_qwen4.py", param="messages")
         try:
             text = self.template.render(messages=messages, tools=body.get("tools"), add_generation_prompt=gen, **kwargs)
         except jinja2.TemplateError as e:
@@ -175,6 +235,74 @@ class Qwen4App(o.App):
         reasoning = text.rstrip("\n").endswith(o.THINK_OPEN)
         ids = self.tok.encode(text, add_special_tokens=False).ids
         return ids, reasoning, [], ids
+
+
+def _daily_main():
+    """--supervise: the front end starts / stops the engine itself (daily.py: idle unload, page-cache prewarm, memory check),
+    guards the API with SPARK_API_KEY and serves the web UI. Engine settings come from the environment (SPARK_ENV sourced by
+    start-qwen4-daily.sh). Remaining arguments go to openai_server's parser."""
+    import argparse, glob, signal
+    import daily
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--supervise", action="store_true")
+    ap.add_argument("--idle-unload", type=float, default=float(os.environ.get("SPARK_IDLE_UNLOAD", "600")),
+                    help="seconds without a request before the engine is stopped (0: never)")
+    ap.add_argument("--min-free-gib", type=float, default=float(os.environ.get("SPARK_MIN_FREE_GIB", "34")),
+                    help="MemAvailable needed to start the engine (0: no check)")
+    ap.add_argument("--no-prewarm", action="store_true", help="do not read the weights into the page cache while unloaded")
+    ap.add_argument("--preload", action="store_true", help="start the engine at once instead of on the first request")
+    dargs, rest = ap.parse_known_args()
+    sys.argv = [sys.argv[0]] + rest
+    env = dict(os.environ)
+    for k in ("SPARK_HOME", "SPARK_BIN", "QWEN4_MODEL"):
+        if not env.get(k):
+            raise SystemExit(f"--supervise needs {k} in the environment (source the SPARK_ENV file)")
+    vision = env.get("QWEN4_VISION") == "1"
+    sock = "/tmp/spark-qwen4.sock"
+    if "--socket" in rest:
+        sock = rest[rest.index("--socket") + 1]
+    if "--vision" not in rest:
+        sys.argv += ["--vision", "on" if vision else "off"]
+    if "--max-model-len" not in rest:      # the engine reports it once loaded; until then the same formula as serve.rs
+        kv = (int(env.get("QWEN4_KV_TOKENS", "262144")) // 4 if int(env.get("QWEN4_KV_TOKENS", "262144")) // 4 > 1024 else 1024) * 4
+        stores = min(max(int(env.get("QWEN4_SERVE_STORES", "1")), 1), 4)
+        sys.argv += ["--max-model-len", str((kv // stores // 4) * 4 - 17)]
+    cmd = ["bash", "-c", 'source "$SPARK_HOME/scripts/env.sh" && exec "$SPARK_BIN" qwen4-serve "$QWEN4_MODEL" "$1"', "qwen4-serve", sock]
+    files = sorted(glob.glob(os.path.join(env["QWEN4_MODEL"], "*.safetensors")))
+    if env.get("QWEN4_DFLASH_MODEL", "none") not in ("", "none"):
+        files += sorted(glob.glob(os.path.join(env["QWEN4_DFLASH_MODEL"], "*.safetensors")))
+    key = env.get("SPARK_API_KEY") or env.get("STRATA_API_KEY") or ""
+
+    class DailyApp(daily.DailyMixin, Qwen4App):
+        def __init__(self, args):
+            super().__init__(args)
+            sup = daily.Supervisor(self, cmd, env, sock, dargs.idle_unload, dargs.min_free_gib, files, not dargs.no_prewarm)
+            self.daily_init(sup, key, vision)
+            _state["app"] = self
+            if dargs.preload:
+                sup.load_async()
+            else:
+                sup._start_prewarm()
+
+    _state = {}
+    make = o.make_handler
+    o.make_handler = lambda app: daily.wrap_handler(make(app), app)
+    o.App = DailyApp
+
+    def _term(signum, frame):
+        app = _state.get("app")
+        if app is not None:
+            app.sup.shutdown()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _term)
+    signal.signal(signal.SIGINT, _term)
+    host = rest[rest.index("--host") + 1] if "--host" in rest else "0.0.0.0"
+    if not key and host not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit(f"binding {host} exposes the server to the network: set SPARK_API_KEY first")
+    print(f"[daily] idle unload {dargs.idle_unload:g} s, min free {dargs.min_free_gib:g} GiB, prewarm "
+          f"{'off' if dargs.no_prewarm else 'on'}, vision {'on' if vision else 'off'}, API key {'set' if key else 'none'}", flush=True)
+    o.main()
 
 
 if __name__ == "__main__":      # patch openai_server only when run, importing this module has no side effects
@@ -189,6 +317,9 @@ if __name__ == "__main__":      # patch openai_server only when run, importing t
         "--max-tokens": "8192",
     }
     for k, v in defaults.items():
-        if k not in sys.argv:
+        if k not in sys.argv and not (k in ("--vision", "--max-model-len") and "--supervise" in sys.argv):
             sys.argv += [k, v]
-    o.main()
+    if "--supervise" in sys.argv:
+        _daily_main()
+    else:
+        o.main()
