@@ -277,11 +277,18 @@ impl Hc {
             None => ffi::hc_norm(x, r, &self.w1, &n),
         }
         let t = emp(&[r, RK], Kind::Float);
+        // FP8 mixes on tensor cores for 5..16 rows; up to 4 rows (b = 1 decode) keep the CUDA-core kernels bit for bit
+        let tc = ffi::hc_tc_on(r);
         match &self.down_l.dec {
             DecWeight::Nvfp4 { codes, scales, scale2 } => {
                 let ws_b = ffi::gemv_ws_bytes(r.min(8), self.down_l.n, self.down_l.k);
                 let ws = emp(&[ws_b], Kind::Uint8);
                 ffi::hc_down_nvfp4_mid2(&n, r, codes, scales, *scale2, self.down_l.k, self.down_l.n, &t, post.as_ref(), self.inject, &ws);
+            }
+            // 5..16 rows: tensor-core GEMV (split-K partials) + fused reduce / mid2
+            DecWeight::Fp8 { q, row_scale } if tc => {
+                let ws = emp(&[ffi::hc_down_fp8_tcs_ws_bytes(r, self.down_l.n)], Kind::Uint8);
+                ffi::hc_down_fp8_tcs_mid2(&n, r, q, row_scale, self.down_l.n, &t, post.as_ref(), self.inject, &ws);
             }
             // fused FP8 GEMV + split-K reduce + mid2 (K = 8192), bitwise equal to fp8_gemv + hc_mid2
             DecWeight::Fp8 { q, row_scale } => ffi::hc_down_fp8_mid2(&n, r, q, row_scale, self.down_l.n, &t, post.as_ref(), self.inject),
@@ -292,6 +299,7 @@ impl Hc {
         }
         match &self.up_l.dec {
             DecWeight::Nvfp4 { codes, scales, scale2 } => ffi::hc_upmix_nvfp4(&t, r, codes, scales, *scale2, &n, &mixed),
+            DecWeight::Fp8 { q, row_scale } if tc => ffi::hc_upmix_fp8_tcs(&t, r, q, row_scale, &n, &mixed),
             // fused FP8 GEMV + mix2, bitwise equal to fp8_gemv + hc_mix2
             DecWeight::Fp8 { q, row_scale } => ffi::hc_upmix_fp8(&t, r, q, row_scale, &n, &mixed),
             DecWeight::Bf16 => {

@@ -91,6 +91,12 @@ extern "C" {
                               t_out: *mut c_void, post_out: *mut c_void, inject: i32, st: St) -> i32;
     fn qwen4_hc_upmix_fp8(t: *const c_void, m: i32, q: *const c_void, row_scale: *const c_void,
                           n_in: *const c_void, mixed: *mut c_void, st: St) -> i32;
+    fn qwen4_hc_tc_on(m: i32) -> i32;
+    fn qwen4_hc_down_fp8_tcs_ws_bytes(m: i32, n: i32) -> usize;
+    fn qwen4_hc_down_fp8_tcs_mid2(x: *const c_void, m: i32, q: *const c_void, row_scale: *const c_void, n: i32,
+                                  t_out: *mut c_void, post_out: *mut c_void, inject: i32, ws: *mut c_void, st: St) -> i32;
+    fn qwen4_hc_upmix_fp8_tcs(t: *const c_void, m: i32, q: *const c_void, row_scale: *const c_void,
+                              n_in: *const c_void, mixed: *mut c_void, st: St) -> i32;
     fn qwen4_moe_route(logits: *const c_void, ld: i64, r: i32, idx: *mut c_void, w: *mut c_void, st: St) -> i32;
     fn qwen4_moe_route_bf16(logits: *const c_void, ld: i64, r: i32, idx: *mut c_void, w: *mut c_void, st: St) -> i32;
     fn qwen4_moe_silu_mul(g: *const c_void, u: *const c_void, h: *mut c_void, n: i64, st: St) -> i32;
@@ -329,6 +335,18 @@ pub fn hc_down_fp8_mid2(x: &Tensor, m: i64, q: &Tensor, row_scale: &Tensor, n: i
 }
 pub fn hc_upmix_fp8(t: &Tensor, m: i64, q: &Tensor, row_scale: &Tensor, n_in: &Tensor, mixed: &Tensor) {
     ok(unsafe { qwen4_hc_upmix_fp8(p(t), m as i32, p(q), p(row_scale), p(n_in), p(mixed), st()) }, "hc_upmix_fp8");
+}
+/// Tensor-core HC mixes for 5..16 rows (QWEN4_HC_TC=0 / QWEN4_GEMV_TC=0: off), checked host-side at launch / capture.
+pub fn hc_tc_on(m: i64) -> bool { unsafe { qwen4_hc_tc_on(m as i32) != 0 } }
+pub fn hc_down_fp8_tcs_ws_bytes(m: i64, n: i64) -> i64 { unsafe { qwen4_hc_down_fp8_tcs_ws_bytes(m as i32, n as i32) as i64 } }
+#[allow(clippy::too_many_arguments)]
+pub fn hc_down_fp8_tcs_mid2(x: &Tensor, m: i64, q: &Tensor, row_scale: &Tensor, n: i64,
+                            t_out: &Tensor, post_out: Option<&Tensor>, inject: bool, ws: &Tensor) {
+    ok(unsafe { qwen4_hc_down_fp8_tcs_mid2(p(x), m as i32, p(q), p(row_scale), n as i32,
+                                           p(t_out), opt(post_out), inject as i32, p(ws), st()) }, "hc_down_fp8_tcs_mid2");
+}
+pub fn hc_upmix_fp8_tcs(t: &Tensor, m: i64, q: &Tensor, row_scale: &Tensor, n_in: &Tensor, mixed: &Tensor) {
+    ok(unsafe { qwen4_hc_upmix_fp8_tcs(p(t), m as i32, p(q), p(row_scale), p(n_in), p(mixed), st()) }, "hc_upmix_fp8_tcs");
 }
 pub fn moe_route(logits: &Tensor, r: i64, idx: &Tensor, w: &Tensor) {
     ok(unsafe { qwen4_moe_route(p(logits), logits.stride()[0], r as i32, p(idx), p(w), st()) }, "moe_route");

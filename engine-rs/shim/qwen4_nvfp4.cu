@@ -1693,6 +1693,83 @@ __global__ __launch_bounds__(128) void fp8_gemv_tcs(const float* __restrict__ x,
     }
 }
 
+// Fused HC decode up [8192, 256] per-row FP8 GEMV + mix2 on tensor cores, for 5..16 rows. A block owns output columns
+// i0 .. i0 + 15 of all four streams: warp s computes weight rows s * 2048 + i0 + [0, 16) (2 MMA tiles of 8) over the
+// whole K = 256 for all rows, with fp8_gemv_tcs's staging (one 256-byte copy per row, padded to 288 bytes: the same
+// bank pattern as TCS_ROW) and 2xTF32 inner loop. The gates go through shared memory and each thread then applies
+// mix2 (same formula as mix2_kernel) to 2 of the 16 rows x 16 columns, so g [M, 8192] never goes to memory.
+__global__ __launch_bounds__(128) void hc_upmix_fp8_tcs(const float* __restrict__ t, int M,
+                                                        const uint8_t* __restrict__ qw, const float* __restrict__ row_scale,
+                                                        const float* __restrict__ n_in, float* __restrict__ mixed)
+{
+    constexpr int D = 2048, F = 8192, K = 256, NT = 2, ROWS = 16, ROWB = 288;
+    __shared__ __align__(16) uint8_t sw[4][ROWS * ROWB];
+    __shared__ float sg[16][4][16];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+    const int i0 = blockIdx.x * 16, nb = warp * D + i0;   // warp = stream
+    uint8_t* my = sw[warp];
+    {
+        // copy pattern: instruction i (0..7) moves rows 2i, 2i + 1, lane -> row 2i + lane / 16, bytes 16 * (lane % 16)
+        const int cr = lane >> 4, cb = (lane & 15) * 16;
+        uint4 nw[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) nw[i] = __ldg(reinterpret_cast<const uint4*>(qw + (int64_t) (nb + 2 * i + cr) * K + cb));
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) *reinterpret_cast<uint4*>(my + (2 * i + cr) * ROWB + cb) = nw[i];
+        __syncwarp();
+    }
+    float c[NT][4];
+    #pragma unroll
+    for (int tt = 0; tt < NT; ++tt) c[tt][0] = c[tt][1] = c[tt][2] = c[tt][3] = 0.f;
+    #pragma unroll
+    for (int u = 0; u < K / 64; ++u)
+    {
+        float lo[16], hi[16];
+        tc_load_x(t, M, K, g, 64 * u + 16 * q, lo, hi);
+        uint4 wb[NT];
+        #pragma unroll
+        for (int tt = 0; tt < NT; ++tt) wb[tt] = *reinterpret_cast<const uint4*>(my + (8 * tt + g) * ROWB + 64 * u + 16 * q);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            uint32_t a[4], e[4];
+            split_tf32(lo[2 * j], a[0], e[0]); split_tf32(hi[2 * j], a[1], e[1]);
+            split_tf32(lo[2 * j + 1], a[2], e[2]); split_tf32(hi[2 * j + 1], a[3], e[3]);
+            #pragma unroll
+            for (int tt = 0; tt < NT; ++tt)
+            {
+                const uint32_t word = j < 2 ? wb[tt].x : j < 4 ? wb[tt].y : j < 6 ? wb[tt].z : wb[tt].w;
+                const float2 f = e4m3x2_f2((word >> (16 * (j & 1))) & 0xFFFFu);
+                const uint32_t b0 = __float_as_uint(f.x), b1 = __float_as_uint(f.y);
+                mma_tf32(c[tt], a, b0, b1);
+                mma_tf32(c[tt], e, b0, b1);
+            }
+        }
+    }
+    // C fragment: c0 = (row g, col 2q), c1 = (g, 2q + 1), c2 = (g + 8, 2q), c3 = (g + 8, 2q + 1); col = weight row in tile
+    #pragma unroll
+    for (int tt = 0; tt < NT; ++tt)
+    {
+        const int ii = 8 * tt + 2 * q;
+        const float s0 = __ldg(row_scale + nb + ii), s1 = __ldg(row_scale + nb + ii + 1);
+        sg[g][warp][ii] = c[tt][0] * s0;
+        sg[g][warp][ii + 1] = c[tt][1] * s1;
+        sg[g + 8][warp][ii] = c[tt][2] * s0;
+        sg[g + 8][warp][ii + 1] = c[tt][3] * s1;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int p = 0; p < 2; ++p)
+    {
+        const int idx = p * 128 + threadIdx.x, m = idx >> 4, ii = idx & 15;
+        if (m >= M) continue;
+        const float* nr = n_in + (int64_t) m * F + i0 + ii;
+        float v0 = nr[0] / (1.0f + __expf(-sg[m][0][ii])), v1 = nr[D] / (1.0f + __expf(-sg[m][1][ii]));
+        float v2 = nr[2 * D] / (1.0f + __expf(-sg[m][2][ii])), v3 = nr[3 * D] / (1.0f + __expf(-sg[m][3][ii]));
+        mixed[(int64_t) m * D + i0 + ii] = ((v0 + v1) + (v2 + v3)) * 0.25f;
+    }
+}
+
 // The tensor-core GEMVs take 5..16 rows, K a multiple of 256 above 256, N >= 512 (QWEN4_GEMV_TC=0: never). One warp
 // per 32 output columns; K is split (deterministic partials + splitk_reduce_kernel) until about 1536 warps run.
 __host__ inline bool gemv_tc_on(int M, int K, int N)
@@ -1706,6 +1783,13 @@ __host__ inline int gemv_tc_splits(int N, int K)
     int sl = (1536 + tiles - 1) / tiles;
     while (sl > 1 && K % (256 * sl) != 0) --sl;   // whole 256-value K blocks per split
     return sl < 1 ? 1 : sl;
+}
+// Tensor-core HC down / up mixes (FP8): 5..16 rows; QWEN4_HC_TC=0 or QWEN4_GEMV_TC=0 keeps the CUDA-core kernels.
+__host__ inline bool hc_tc_on(int M)
+{
+    const char* e = getenv("QWEN4_HC_TC");      // host-side, at launch / capture
+    const char* f = getenv("QWEN4_GEMV_TC");
+    return !(e && e[0] == '0') && !(f && f[0] == '0') && M > 4 && M <= 16;
 }
 }  // namespace q4fp4
 
@@ -1941,6 +2025,36 @@ int qwen4_hc_upmix_fp8(const void* t, int M, const void* q, const void* row_scal
         else if (mm <= 4) q4fp4::hc_upmix_fp8_kernel<4><<<g, 128, 0, st>>>(tr, mm, qq, rs, nr, mr);
         else q4fp4::hc_upmix_fp8_kernel<8><<<g, 128, 0, st>>>(tr, mm, qq, rs, nr, mr);
     }
+    return (int) cudaGetLastError();
+}
+
+int qwen4_hc_tc_on(int M) { return q4fp4::hc_tc_on(M) ? 1 : 0; }
+
+size_t qwen4_hc_down_fp8_tcs_ws_bytes(int M, int N)
+{
+    return (size_t) q4fp4::gemv_tc_splits(N, 8192) * M * N * 4 + 256;
+}
+
+// Tensor-core HC down (5..16 rows, ws >= qwen4_hc_down_fp8_tcs_ws_bytes): fp8_gemv_tcs writes deterministic per-split
+// partials [sl, M, N] (already x row_scale; N = 260 clamps in the last tile), splitk_reduce_hc_mid2 sums them and
+// writes t / post.
+int qwen4_hc_down_fp8_tcs_mid2(const void* x, int M, const void* q, const void* row_scale, int N,
+                               void* t_out, void* post_out, int inject, void* ws, cudaStream_t st)
+{
+    constexpr int K = 8192;
+    const int sl = q4fp4::gemv_tc_splits(N, K);
+    q4fp4::fp8_gemv_tcs<<<dim3((N + 127) / 128, sl), 128, 0, st>>>((const float*) x, M, (const uint8_t*) q, (const float*) row_scale,
+                                                                   K, N, (float*) ws);
+    q4fp4::splitk_reduce_hc_mid2_kernel<<<(M * N + 255) / 256, 256, 0, st>>>((const float*) ws, sl, M, N, (float*) t_out,
+                                                                              (float*) post_out, inject);
+    return (int) cudaGetLastError();
+}
+
+// Tensor-core HC up + mix2 (5..16 rows): one launch.
+int qwen4_hc_upmix_fp8_tcs(const void* t, int M, const void* q, const void* row_scale, const void* n_in, void* mixed, cudaStream_t st)
+{
+    q4fp4::hc_upmix_fp8_tcs<<<q4fp4::H / 16, 128, 0, st>>>((const float*) t, M, (const uint8_t*) q, (const float*) row_scale,
+                                                           (const float*) n_in, (float*) mixed);
     return (int) cudaGetLastError();
 }
 
