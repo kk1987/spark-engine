@@ -68,13 +68,37 @@ text, counting shapes, two pictures in one message, and a follow-up turn that re
 `spark-engine qwen4-vision-probe <model_dir> <canvas.u8> <height> <width>` times the tower on a raw RGB canvas and
 compares fp16 and FP32 attention.
 
+## Concurrency
+
+Each store (QWEN4_SERVE_STORES, 1..4, QWEN4_KV_TOKENS / stores positions each) runs one request; more queue in arrival
+order. The service runs 4 stores x 262144 (QWEN4_KV_TOKENS=1048576: KV pool 10.8 GiB instead of 2.7, the engine about
+36.5 GiB instead of 28), so every request keeps the full context. Every loop turn prefills one piece of the oldest
+prompt still prefilling (8192 tokens, 2048 while others decode: they wait for it, about 0.5 s), then runs one decode
+round over every decoding request: one target pass over all their verify rows (`BatchDecoder` in `qwen4/graph.rs`,
+CUDA graphs captured per set of stores), then each store's DFlash2 absorb / propose. Dense projections take
+tensor-core kernels for 5..16 rows (QWEN4_GEMV_TC=0: CUDA cores); a lone request (4 rows) runs exactly as before.
+
+Measured on the N1X (greedy, 300 tokens; the llm-eval concurrency probe, 1 / 2 / 4 streams):
+
+| streams | aggregate tok/s | per stream |
+|---|---|---|
+| 1 | 111 | 113 |
+| 2 | 117 | 62 |
+| 4 | 137 (179 on four short greedy prompts) | 40 |
+
+Before batching the 4 streams ran one by one at 98 tok/s aggregate. A round of 4 x 4 rows takes about 55 ms against 20
+for one: the routed experts dominate (16 rows touch about 100 distinct experts per layer instead of 30, at the memory
+bandwidth), then the HC mixes and the four per-store DFlash2 proposals (about 10 ms; batching them needs
+segment-aware drafter kernels). Batched rows sum in another order than a lone row, so a request's greedy text can change
+with its batch from a near-tie token on.
+
 ## Web UI
 
 `GET /` opens the chat, `GET /monitor` the monitor: two views of one static page in `engine-rs/serve/web/` (no build
 step, no external requests), so switching between them does not interrupt a reply that is streaming. The page asks for
 the API key when the server answers 401. The chat keeps each conversation in its own localStorage entry, so several tabs
-or windows can be open at once; the engine runs one request at a time, and a request sent while another is running
-shows that it is queued. The chat shows the thinking separately, renders Markdown, takes pictures by button, paste or drag-and-drop
+or windows can be open at once; the engine runs up to QWEN4_SERVE_STORES requests at once (see Concurrency), and a
+request sent while all of them are busy shows that it is queued. The chat shows the thinking separately, renders Markdown, takes pictures by button, paste or drag-and-drop
 (downscaled in the browser to 2048 px), and shows decode / prefill speed, time to first token and model load time per
 answer. The monitor polls `GET /api/status` (engine state, idle countdown, memory, GPU from `nvidia-smi`, CPU, the last
 100 requests) and has load / unload buttons.
