@@ -101,10 +101,19 @@ row, so a request's greedy text can change with its batch from a near-tie token 
 step, no external requests), so switching between them does not interrupt a reply that is streaming. The page asks for
 the API key when the server answers 401. The chat keeps each conversation in its own localStorage entry, so several tabs
 or windows can be open at once; the engine runs up to QWEN4_SERVE_STORES requests at once (see Concurrency), and a
-request sent while all of them are busy shows that it is queued. A request without max_tokens (the chat leaves it out unless set) gets 65536 tokens for thinking and answer together. The chat shows the thinking separately, renders Markdown, takes pictures by button, paste or drag-and-drop
+request sent while all of them are busy shows that it is queued. A request without max_tokens (the chat leaves it out unless set) gets 65536 tokens for thinking and answer together. Each tab keeps its own open chat across reloads (sessionStorage); a new tab starts a new one. Hovering a message shows when it was sent or finished. The chat shows the thinking separately, renders Markdown, takes pictures by button, paste or drag-and-drop
 (downscaled in the browser to 2048 px), and shows decode / prefill speed, time to first token and model load time per
 answer. The monitor polls `GET /api/status` (engine state, idle countdown, memory, GPU from `nvidia-smi`, CPU, the last
 100 requests) and has load / unload buttons.
+
+## Archive
+
+Every `/v1/chat/completions` and `/v1/completions` request is archived for good, with no expiry, under
+SPARK_ARCHIVE_DIR (default `~/.local/share/spark-engine/archive`): one gzip member per request appended to
+`<YYYY-MM-DD>.jsonl.gz` (local date; read with `zcat`). A record holds the request body as sent, the reply (reasoning,
+content and the raw generated text with special tokens), finish, usage, timings, the client address and any error.
+Inline images are written once each as `images/<sha256>.<ext>` and referenced as `archive:images/...` in the request.
+Requests rejected before generation (bad JSON, too long) are not archived.
 
 ## Keeping up with upstream
 

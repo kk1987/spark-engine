@@ -280,6 +280,16 @@ function copyButton(getText) {
   return b;
 }
 
+// Send / finish time of a message, shown on hover (full date and time as its tooltip).
+function timeNode(ts) {
+  if (!isNum(ts)) return null;
+  const d = new Date(ts), now = new Date();
+  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const text = d.toDateString() === now.toDateString() ? hm
+    : d.toLocaleDateString([], { ...(d.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}), month: "short", day: "numeric" }) + " " + hm;
+  return el("span", { class: "msg-time", text, title: d.toLocaleString() });
+}
+
 function userNode(m, isLastUser) {
   const node = el("div", { class: "msg user" });
   const imgs = imagesNode(m);
@@ -298,7 +308,7 @@ function userNode(m, isLastUser) {
     return node;
   }
   if (m.text) node.append(el("div", { class: "bubble", text: m.text }));
-  const actions = el("div", { class: "msg-actions" }, copyButton(() => m.text));
+  const actions = el("div", { class: "msg-actions" }, timeNode(m.ts), copyButton(() => m.text));
   if (isLastUser && !live) actions.append(actionButton(t("msg.edit"), () => { editing = m; renderChat(); }));
   node.append(actions);
   return node;
@@ -377,7 +387,7 @@ function paintAssistant(v) {
     v.actionsDone = true;
     v.actions.replaceChildren(el("div", { class: "badges" }, ...statBadges(m),
       m.stopped ? el("span", { class: "badge warn", text: t("msg.stopped") }) : null,
-      m.finish && m.finish !== "stop" ? el("span", { class: "badge warn", text: m.finish }) : null));
+      m.finish && m.finish !== "stop" ? el("span", { class: "badge warn", text: m.finish }) : null), timeNode(m.ts));
     if (m.text) v.actions.append(copyButton(() => m.text));
     if (v.isLast) v.actions.append(actionButton(t("msg.regen"), regenerate));
   }
@@ -600,7 +610,7 @@ async function sendFromComposer() {
     chats.push(chat); setCurrent(chat.id);
   }
   if (!chat.title) chat.title = (text.split("\n")[0] || "").slice(0, 60) || t("chat.imageTitle");
-  chat.messages.push({ role: "user", text, images });
+  chat.messages.push({ role: "user", text, images, ts: Date.now() });
   input.value = ""; autoGrow(); pending = []; renderThumbs();
   editing = null;
   await generate(chat);
@@ -620,6 +630,7 @@ function resendEdited(m, text) {
   if (k < 0) return;
   m.text = text.trim();
   if (!m.text && !m.images?.length) return;
+  m.ts = Date.now();
   chat.messages.length = k + 1;
   if (k === chat.messages.findIndex(x => x.role === "user")) chat.title = (m.text.split("\n")[0] || "").slice(0, 60) || chat.title;
   editing = null;

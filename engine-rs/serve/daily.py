@@ -13,8 +13,12 @@ Engine lifecycle (Supervisor):
 Auth: SPARK_API_KEY (or STRATA_API_KEY) set -> /v1/*, /api/*, /metrics and /tokenize need "Authorization: Bearer <key>" or
   "x-api-key: <key>"; the web pages and their assets are public (they hold no data). /health is open.
 Web: GET / (chat), GET /monitor, GET /web/<file> (serve/web/), GET /api/status, POST /api/load, POST /api/unload.
+Archive: every /v1/chat/completions and /v1/completions request is kept, with no expiry, in SPARK_ARCHIVE_DIR (default
+  ~/.local/share/spark-engine/archive): one gzip member per request appended to <YYYY-MM-DD>.jsonl.gz (local date; read with
+  zcat), holding the request body, the reply (reasoning, content and the raw generated text), finish, usage, timings and
+  any error. Inline images (data: URLs) are stored once each as images/<sha256>.<ext> and referenced as "archive:images/...".
 """
-import collections, hmac, json, os, re, shutil, socket, subprocess, threading, time
+import base64, collections, copy, gzip, hashlib, hmac, json, os, re, shutil, socket, subprocess, threading, time
 from pathlib import Path
 
 import openai_server as o
@@ -23,6 +27,49 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 WEB_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
              ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".json": "application/json", ".woff2": "font/woff2"}
 GIB = 1 << 30
+_req = threading.local()        # the request a handler thread is serving: body, path, client (for the archive)
+
+
+class Archive:
+    """Append-only, never-pruned log of every generation request and its reply (see the module docstring)."""
+
+    def __init__(self, root):
+        self.root = Path(root).expanduser()
+        (self.root / "images").mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+
+    def _image(self, url):
+        m = re.match(r"data:image/([a-zA-Z0-9.+-]+);base64,(.*)", url, re.S)
+        if not m:
+            return url
+        data = base64.b64decode(m.group(2))
+        name = f"images/{hashlib.sha256(data).hexdigest()}.{m.group(1).lower().replace('jpeg', 'jpg')}"
+        f = self.root / name
+        if not f.exists():
+            tmp = f.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(f)
+        return "archive:" + name
+
+    def _strip(self, v):
+        if isinstance(v, dict):
+            return {k: self._strip(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [self._strip(x) for x in v]
+        if isinstance(v, str) and v.startswith("data:image/"):
+            return self._image(v)
+        return v
+
+    def write(self, rec):
+        try:
+            if rec.get("request") is not None:
+                rec["request"] = self._strip(copy.deepcopy(rec["request"]))
+            line = json.dumps(rec, ensure_ascii=False) + "\n"
+            path = self.root / (time.strftime("%Y-%m-%d", time.localtime(rec["ts"])) + ".jsonl.gz")
+            with self.lock, gzip.open(path, "at", encoding="utf-8") as f:
+                f.write(line)
+        except Exception as e:      # never fail a request because the archive could not be written
+            print(f"[daily] archive write failed: {e!r}", flush=True)
 
 
 def meminfo():
@@ -339,16 +386,32 @@ class DailyMixin:
         self.sys = SysStats()
         self.t_start = time.time()
         self.n_total = self.n_errors = 0
+        self.archive = Archive(os.environ.get("SPARK_ARCHIVE_DIR") or "~/.local/share/spark-engine/archive")
+        print(f"[daily] archiving requests to {self.archive.root}", flush=True)
+
+    def _archive(self, t0, stream_text, out=None, finish=None, usage=None, timing=None, error=None):
+        self.archive.write({
+            "ts": t0, "end": time.time(), "path": getattr(_req, "path", None), "client": getattr(_req, "client", None),
+            "request": getattr(_req, "body", None),
+            "reply": {"reasoning": getattr(stream_text, "reasoning", None), "content": getattr(stream_text, "content", None),
+                      "text": self.tok.decode(list(out), skip_special_tokens=False) if out is not None else None},
+            "finish": finish, "usage": usage, "timing": timing, "error": error})
 
     def run(self, ids, max_new, stop_ids, stream_text, on_text=None, alive=None, mm=None):
-        waited = self.sup.acquire()
+        t0 = time.time()
+        try:
+            waited = self.sup.acquire()
+        except Exception as e:
+            self._archive(t0, stream_text, error=repr(e))
+            raise
         t0 = time.time()
         try:
             out, finish, usage, timing = super().run(ids, max_new, stop_ids, stream_text, on_text, alive, mm)
-        except Exception:
+        except Exception as e:
             with self.mlock:
                 self.n_total += 1
                 self.n_errors += 1
+            self._archive(t0, stream_text, error=repr(e))
             raise
         finally:
             self.sup.release()
@@ -366,6 +429,7 @@ class DailyMixin:
             "images": len(mm or []), "finish": finish, "load_ms": timing["load_ms"]})
         with self.mlock:
             self.n_total += 1
+        self._archive(t0, stream_text, out, finish, usage, timing)
         return out, finish, usage, timing
 
     def status(self):
@@ -428,6 +492,19 @@ def wrap_handler(H, app):
             if p == "/api/status":
                 return self._send(200, app.status())
             return super().do_GET()
+
+        def chat(self, body):
+            return self._archived("/v1/chat/completions", body, super().chat)
+
+        def completions(self, body):
+            return self._archived("/v1/completions", body, super().completions)
+
+        def _archived(self, path, body, fn):
+            _req.body, _req.path, _req.client = body, path, self.client_address[0]
+            try:
+                return fn(body)
+            finally:
+                _req.body = _req.path = _req.client = None
 
         def do_POST(self):
             p = self.path.split("?")[0]
