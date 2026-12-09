@@ -168,7 +168,10 @@ function loadChats() {
   return out;
 }
 let chats = loadChats();
-let currentId = loadJSON(CURRENT, null);
+// The open chat is per tab (sessionStorage survives a reload or a discarded tab coming back); a new tab starts a new
+// chat. A shared key made every tab that reloaded open whichever chat another tab had opened last.
+let currentId = (() => { try { return JSON.parse(sessionStorage.getItem(CURRENT)); } catch (_) { return null; } })();
+try { localStorage.removeItem(CURRENT); } catch (_) { /* ignore */ }
 if (!chats.some(c => c.id === currentId)) currentId = null;
 const settings = Object.assign({ effort: "high", temperature: "", maxTokens: "", system: "" }, loadJSON(SETTINGS, {}));
 
@@ -212,7 +215,7 @@ function removeChat(chat) { try { localStorage.removeItem(CHAT + chat.id); } cat
 function saveSettings() { try { localStorage.setItem(SETTINGS, JSON.stringify(settings)); } catch (_) { /* ignore */ } }
 function setCurrent(id) {
   currentId = id;
-  try { localStorage.setItem(CURRENT, JSON.stringify(id)); } catch (_) { /* ignore */ }
+  try { sessionStorage.setItem(CURRENT, JSON.stringify(id)); } catch (_) { /* ignore */ }
 }
 
 // ================================================================ sidebar
