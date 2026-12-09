@@ -101,7 +101,7 @@ row, so a request's greedy text can change with its batch from a near-tie token 
 step, no external requests), so switching between them does not interrupt a reply that is streaming. The page asks for
 the API key when the server answers 401. The chat keeps each conversation in its own localStorage entry, so several tabs
 or windows can be open at once; the engine runs up to QWEN4_SERVE_STORES requests at once (see Concurrency), and a
-request sent while all of them are busy shows that it is queued. The chat shows the thinking separately, renders Markdown, takes pictures by button, paste or drag-and-drop
+request sent while all of them are busy shows that it is queued. A request without max_tokens (the chat leaves it out unless set) gets 65536 tokens for thinking and answer together. The chat shows the thinking separately, renders Markdown, takes pictures by button, paste or drag-and-drop
 (downscaled in the browser to 2048 px), and shows decode / prefill speed, time to first token and model load time per
 answer. The monitor polls `GET /api/status` (engine state, idle countdown, memory, GPU from `nvidia-smi`, CPU, the last
 100 requests) and has load / unload buttons.

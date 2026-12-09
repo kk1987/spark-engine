@@ -314,7 +314,7 @@ if __name__ == "__main__":      # patch openai_server only when run, importing t
         "--model-name": "qwen4-35b-a3b",
         "--vision": "off",
         "--max-model-len": "262127",   # the engine's limit with the default QWEN4_KV_TOKENS and one store
-        "--max-tokens": "8192",
+        "--max-tokens": "65536",     # thinking + answer when the request omits max_tokens; Qwen suggests long budgets
     }
     for k, v in defaults.items():
         if k not in sys.argv and not (k in ("--vision", "--max-model-len") and "--supervise" in sys.argv):
