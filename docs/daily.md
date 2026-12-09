@@ -75,22 +75,25 @@ order. The service runs 4 stores x 262144 (QWEN4_KV_TOKENS=1048576: KV pool 10.8
 about 39 GiB instead of 28, so SPARK_MIN_FREE_GIB=46), and every request keeps the full context. Every loop turn prefills one piece of the oldest
 prompt still prefilling (8192 tokens, 2048 while others decode: they wait for it, about 0.5 s), then runs one decode
 round over every decoding request: one target pass over all their verify rows (`BatchDecoder` in `qwen4/graph.rs`,
-CUDA graphs captured per set of stores), then each store's DFlash2 absorb / propose. Dense projections take
-tensor-core kernels for 5..16 rows (QWEN4_GEMV_TC=0: CUDA cores); a lone request (4 rows) runs exactly as before.
+CUDA graphs captured per set of stores), a commit graph, then one DFlash2 absorb / propose graph for all of them
+(segment-aware conv, RoPE, KV append and selector kernels; attention per store). Dense projections and the HC mixes
+take tensor-core kernels for 5..16 rows (QWEN4_GEMV_TC=0 / QWEN4_HC_TC=0: CUDA cores), and QSA attention runs one
+segmented pass per layer over all sequences (QWEN4_QSA_SEGS=0: one pass per sequence). A lone request runs exactly as
+before.
 
-Measured on the N1X (greedy, 300 tokens; the llm-eval concurrency probe, 1 / 2 / 4 streams):
+Measured on the N1X (the llm-eval concurrency probe, 1 / 2 / 4 streams of 1024 tokens, three rounds; greedy: four
+300-token prompts at once):
 
 | streams | aggregate tok/s | per stream |
 |---|---|---|
-| 1 | 111 | 113 |
-| 2 | 117 | 62 |
-| 4 | 137 (179 on four short greedy prompts) | 40 |
+| 1 | 102 | 104 |
+| 2 | 134 | 76 |
+| 4 | 170 (203 greedy) | 48 |
 
-Before batching the 4 streams ran one by one at 98 tok/s aggregate. A round of 4 x 4 rows takes about 55 ms against 20
-for one: the routed experts dominate (16 rows touch about 100 distinct experts per layer instead of 30, at the memory
-bandwidth), then the HC mixes and the four per-store DFlash2 proposals (about 10 ms; batching them needs
-segment-aware drafter kernels). Batched rows sum in another order than a lone row, so a request's greedy text can change
-with its batch from a near-tie token on.
+The same session with the per-store proposals (a4d84da) gave 101 / 139 / 140 (169 greedy); before batching the 4
+streams ran one by one at 98. What remains at 4 x 4 rows is mostly the routed experts: 16 rows touch about 100
+distinct experts per layer instead of 30, read at the memory bandwidth. Batched rows sum in another order than a lone
+row, so a request's greedy text can change with its batch from a near-tie token on.
 
 ## Web UI
 
